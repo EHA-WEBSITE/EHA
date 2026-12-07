@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="ar" dir="rtl" class="scroll-smooth">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>EHA</title>
+    <meta
+      name="description"
+      content="منصة EHA — المناهج الطبية والأدوات التعليمية المتكاملة"
+    />
+    <meta property="og:title" content="EHA" />
+    <meta
+      property="og:description"
+      content="منصة EHA — المناهج الطبية والأدوات التعليمية المتكاملة"
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#FCF8E8" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="EHA" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Almarai:wght@400;700;800&family=Amiri:ital,wght@0,400;0,700;1,400&family=Amiri+Quran&family=Aref+Ruqaa:wght@400;700&family=Cairo:wght@400;500;600;700;800&family=Changa:wght@500;700;800&family=Cinzel:wght@600;700;800&family=Cormorant+Garamond:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Lalezar&family=Montserrat:wght@500;700;800&family=Oswald:wght@500;700&family=Playfair+Display:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Poppins:wght@500;600;700&family=Readex+Pro:wght@400;600;700&family=Reem+Kufi:wght@500;700&family=Scheherazade+New:wght@400;700&family=Space+Grotesk:wght@600;700&family=Tajawal:wght@400;500;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      try {
+        var t = localStorage.getItem('eha-theme') || 'mozi';
+        var r = document.documentElement;
+        r.classList.remove('dark', 'theme-mozi', 'theme-pistachio', 'theme-white');
+        if (t === 'dark') r.classList.add('dark');
+        else if (t === 'pistachio') r.classList.add('theme-pistachio');
+        else if (t === 'white') r.classList.add('theme-white');
+        else r.classList.add('theme-mozi');
+
+        var f = localStorage.getItem('eha-font') || 'cairo';
+        var fontMap = {
+          cairo: ['"Cairo", "Amiri", system-ui, sans-serif', '"Amiri", "Cairo", Georgia, serif'],
+          tajawal: ['"Tajawal", system-ui, sans-serif', '"Tajawal", "Cairo", sans-serif'],
+          almarai: ['"Almarai", system-ui, sans-serif', '"Almarai", "Cairo", sans-serif'],
+          ibm: ['"IBM Plex Sans Arabic", system-ui, sans-serif', '"IBM Plex Sans Arabic", "Cairo", sans-serif'],
+          readex: ['"Readex Pro", system-ui, sans-serif', '"Readex Pro", "Cairo", sans-serif'],
+          amiri: ['"Amiri", "Cairo", Georgia, serif', '"Amiri", Georgia, serif'],
+          changa: ['"Changa", system-ui, sans-serif', '"Changa", "Cairo", sans-serif']
+        };
+        var pair = fontMap[f] || fontMap.cairo;
+        r.style.setProperty('--eha-user-font', pair[0]);
+        r.style.setProperty('--eha-display-font', pair[1]);
+      } catch (e) {}
+      try {
+        if (typeof crypto !== 'undefined' && !crypto.randomUUID) {
+          crypto.randomUUID = function () {
+            var buf = new Uint8Array(16);
+            if (crypto.getRandomValues) crypto.getRandomValues(buf);
+            else for (var i = 0; i < 16; i++) buf[i] = Math.floor(Math.random() * 256);
+            buf[6] = (buf[6] & 0x0f) | 0x40;
+            buf[8] = (buf[8] & 0x3f) | 0x80;
+            var hex = Array.prototype.map.call(buf, function (b) {
+              return ('0' + b.toString(16)).slice(-2);
+            });
+            return (
+              hex.slice(0, 4).join('') +
+              '-' +
+              hex.slice(4, 6).join('') +
+              '-' +
+              hex.slice(6, 8).join('') +
+              '-' +
+              hex.slice(8, 10).join('') +
+              '-' +
+              hex.slice(10, 16).join('')
+            );
+          };
+        }
+        if (!Array.prototype.at) {
+          Array.prototype.at = function (n) {
+            n = Math.trunc(n) || 0;
+            if (n < 0) n += this.length;
+            if (n < 0 || n >= this.length) return undefined;
+            return this[n];
+          };
+        }
+        if (!Array.prototype.findLast) {
+          Array.prototype.findLast = function (predicate, thisArg) {
+            for (var i = this.length - 1; i >= 0; i--) {
+              if (predicate.call(thisArg, this[i], i, this)) return this[i];
+            }
+            return undefined;
+          };
+        }
+        if (!Array.prototype.findLastIndex) {
+          Array.prototype.findLastIndex = function (predicate, thisArg) {
+            for (var i = this.length - 1; i >= 0; i--) {
+              if (predicate.call(thisArg, this[i], i, this)) return i;
+            }
+            return -1;
+          };
+        }
+        if (!Promise.withResolvers) {
+          Promise.withResolvers = function () {
+            var resolve, reject;
+            var promise = new Promise(function (res, rej) {
+              resolve = res;
+              reject = rej;
+            });
+            return {promise: promise, resolve: resolve, reject: reject};
+          };
+        }
+        if (!Promise.try) {
+          Promise.try = function (fn) {
+            var args = Array.prototype.slice.call(arguments, 1);
+            return new Promise(function (resolve) {
+              resolve(fn.apply(undefined, args));
+            });
+          };
+        }
+        if (typeof Map !== 'undefined' && !Map.prototype.getOrInsert) {
+          Map.prototype.getOrInsert = function (key, defaultValue) {
+            if (this.has(key)) return this.get(key);
+            this.set(key, defaultValue);
+            return defaultValue;
+          };
+        }
+        if (typeof Map !== 'undefined' && !Map.prototype.getOrInsertComputed) {
+          Map.prototype.getOrInsertComputed = function (key, callbackfn) {
+            if (this.has(key)) return this.get(key);
+            var val = callbackfn(key);
+            this.set(key, val);
+            return val;
+          };
+        }
+        if (typeof URL !== 'undefined' && !URL.canParse) {
+          URL.canParse = function (url, base) {
+            try {
+              new URL(url, base);
+              return true;
+            } catch (e) {
+              return false;
+            }
+          };
+        }
+        if (!Object.hasOwn) {
+          Object.hasOwn = function (obj, prop) {
+            return Object.prototype.hasOwnProperty.call(obj, prop);
+          };
+        }
+        if (!String.prototype.replaceAll) {
+          String.prototype.replaceAll = function (str, newStr) {
+            if (Object.prototype.toString.call(str).toLowerCase() === '[object regexp]') {
+              return this.replace(str, newStr);
+            }
+            return this.split(str).join(newStr);
+          };
+        }
+      } catch (e) {}
+      try {
+        if (window.location.search.indexOf('reset-sw=1') !== -1 && 'serviceWorker' in navigator) {
+          navigator.serviceWorker.getRegistrations().then(function (regs) {
+            regs.forEach(function (reg) { reg.unregister(); });
+          });
+          if (window.caches && caches.keys) {
+            caches.keys().then(function (keys) {
+              keys.forEach(function (k) { caches.delete(k); });
+            });
+          }
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body class="bg-[#FCF8E8] text-[#241C0B] dark:bg-[#0F172A] dark:text-[#F8FAFC] antialiased selection:bg-[#9E7316]/15 selection:text-[#7D5A0E] dark:selection:bg-[#D4A64A]/20 dark:selection:text-[#F8FAFC]">
+    <div id="root">
+      <div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;font-family:system-ui,-apple-system,sans-serif;">
+        <div style="position:relative;width:72px;height:72px;display:flex;align-items:center;justify-content:center;">
+          <div style="position:absolute;inset:0;border-radius:9999px;border:3px solid rgba(158,115,22,0.18);border-top-color:#9E7316;animation:ehaSpin 1s linear infinite;"></div>
+          <span style="font-size:20px;font-weight:900;letter-spacing:2px;color:#9E7316;">EHA</span>
+        </div>
+        <p id="eha-boot-msg" style="margin-top:14px;font-size:13px;font-weight:700;opacity:0.75;">جاري تشغيل منصة EHA...</p>
+      </div>
+      <style>@keyframes ehaSpin{to{transform:rotate(360deg)}}</style>
+    </div>
+    <script>
+      (function () {
+        window.__EHA_SHOW_BOOT_RECOVERY__ = function (reason) {
+          if (window.__EHA_APP_MOUNTED__) return;
+          var rootEl = document.getElementById('root');
+          if (!rootEl) return;
+          var safeReason = String(reason || '').slice(0, 180);
+          rootEl.innerHTML =
+            '<div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;font-family:system-ui,-apple-system,sans-serif;direction:rtl;">' +
+            '<div style="max-width:420px;width:100%;border:1px solid #E5D9AD;border-radius:16px;background:#FFFDF6;padding:24px;">' +
+            '<div style="font-size:26px;font-weight:800;color:#7D5A0E;">EHA</div>' +
+            '<h2 style="margin:10px 0 6px;font-size:17px;color:#241C0B;">تعذر إكمال تحميل الصفحة</h2>' +
+            '<p style="margin:0 0 14px;font-size:13px;line-height:1.6;color:#5C4B24;">قد يكون السبب ضعف الاتصال المؤقت أو ذاكرة المتصفح القديمة. اضغط إعادة التحميل أو تحديث المنصة.</p>' +
+            (safeReason ? '<p style="margin:0 0 14px;font-size:11px;color:#8A6212;word-break:break-word;" dir="ltr">' + safeReason.replace(/[<>&"]/g, '') + '</p>' : '') +
+            '<button onclick="window.location.href=window.location.pathname+\'?reset-sw=1\'" style="width:100%;padding:10px 16px;border:none;border-radius:10px;background:#9E7316;color:#fff;font-size:14px;font-weight:700;cursor:pointer;">إعادة تحميل المنصة</button>' +
+            '</div></div>';
+        };
+        window.addEventListener('error', function (ev) {
+          if (!window.__EHA_APP_MOUNTED__) {
+            window.__EHA_SHOW_BOOT_RECOVERY__(ev && ev.message ? ev.message : 'Boot script error');
+          }
+        });
+        setTimeout(function () {
+          if (!window.__EHA_APP_MOUNTED__) {
+            window.__EHA_SHOW_BOOT_RECOVERY__('');
+          }
+        }, 12000);
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

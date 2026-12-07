@@ -1,0 +1,8 @@
+{
+  "name": "EHA",
+  "description": "منصة EHA — المناهج الطبية والأدوات التعليمية المتكاملة",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

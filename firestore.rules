@@ -1,0 +1,317 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdminEmail() {
+      return isVerifiedUser() &&
+        request.auth.token.email != null &&
+        request.auth.token.email == 'issa.hesham20@gmail.com';
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        isBootstrappedAdminEmail() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidAdminMarker(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'syncedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'syncedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == uid &&
+        data.uid == request.auth.uid &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 200 &&
+        data.email == 'issa.hesham20@gmail.com' &&
+        data.syncedAt is timestamp &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidUserCloudProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 254 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 160 &&
+        data.role is string &&
+        data.role in ['user', 'admin'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBoundedSectionList(sections) {
+      return sections is list &&
+        sections.size() <= 50 &&
+        (sections.size() == 0 || (sections[0] is string && sections[0].size() <= 120));
+    }
+
+    function isValidEhaVaultUser(data, recordId) {
+      return data.keys().hasAll([
+          'recordId', 'email', 'name', 'role', 'passwordHash',
+          'isActive', 'approvalStatus', 'userCreatedAt', 'syncedByUid', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'recordId', 'email', 'username', 'name', 'bio', 'specialty', 'avatarUrl',
+          'role', 'passwordHash', 'passcodeEnc', 'recoveryCodeHash',
+          'subscriptionMonths', 'subscriptionStartedAt', 'subscriptionExpiresAt',
+          'isActive', 'approvalStatus', 'allowedSections', 'lastActiveAt',
+          'userCreatedAt', 'syncedByUid', 'syncedAt'
+        ]) &&
+        isValidId(data.recordId) &&
+        data.recordId == recordId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.role is string && data.role in ['user', 'admin'] &&
+        data.passwordHash is string && data.passwordHash.size() >= 10 && data.passwordHash.size() <= 300 &&
+        data.isActive is bool &&
+        data.approvalStatus is string && data.approvalStatus in ['approved', 'pending', 'rejected'] &&
+        data.userCreatedAt is string && data.userCreatedAt.size() >= 4 && data.userCreatedAt.size() <= 64 &&
+        isValidId(data.syncedByUid) &&
+        data.syncedByUid == request.auth.uid &&
+        data.syncedAt is timestamp &&
+        data.syncedAt == request.time &&
+        (!('username' in data) || (data.username is string && data.username.size() <= 80)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 600)) &&
+        (!('specialty' in data) || (data.specialty is string && data.specialty.size() <= 160)) &&
+        (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 120000)) &&
+        (!('passcodeEnc' in data) || (data.passcodeEnc is string && data.passcodeEnc.size() <= 1000)) &&
+        (!('recoveryCodeHash' in data) || (data.recoveryCodeHash is string && data.recoveryCodeHash.size() <= 300)) &&
+        (!('subscriptionMonths' in data) || (data.subscriptionMonths is number && data.subscriptionMonths >= 0 && data.subscriptionMonths <= 1200)) &&
+        (!('subscriptionStartedAt' in data) || (data.subscriptionStartedAt is string && data.subscriptionStartedAt.size() <= 64)) &&
+        (!('subscriptionExpiresAt' in data) || (data.subscriptionExpiresAt is string && data.subscriptionExpiresAt.size() <= 64)) &&
+        (!('allowedSections' in data) || isValidBoundedSectionList(data.allowedSections)) &&
+        (!('lastActiveAt' in data) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 64));
+    }
+
+    function isValidEhaVaultFeature(data, featureId) {
+      return data.keys().hasAll([
+          'featureId', 'slug', 'titleAr', 'titleEn', 'description',
+          'sectionUrl', 'iconName', 'createdBy', 'featureCreatedAt', 'syncedByUid', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'featureId', 'slug', 'titleAr', 'titleEn', 'description',
+          'sectionUrl', 'iconName', 'createdBy', 'featureCreatedAt', 'syncedByUid', 'syncedAt'
+        ]) &&
+        isValidId(data.featureId) &&
+        data.featureId == featureId &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 120 &&
+        data.titleAr is string && data.titleAr.size() >= 1 && data.titleAr.size() <= 120 &&
+        data.titleEn is string && data.titleEn.size() <= 120 &&
+        data.description is string && data.description.size() <= 600 &&
+        data.sectionUrl is string && data.sectionUrl.size() >= 1 && data.sectionUrl.size() <= 500 &&
+        data.iconName is string && data.iconName.size() <= 64 &&
+        data.createdBy is string && data.createdBy.size() <= 160 &&
+        data.featureCreatedAt is string && data.featureCreatedAt.size() <= 64 &&
+        isValidId(data.syncedByUid) &&
+        data.syncedByUid == request.auth.uid &&
+        data.syncedAt is timestamp &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidEhaVaultSettings(data) {
+      return data.keys().hasAll([
+          'announcementBanner', 'requireManualApproval', 'maintenanceMode',
+          'maintenanceMessage', 'disabledBuiltInSections', 'siteTagline',
+          'syncedByUid', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'announcementBanner', 'requireManualApproval', 'maintenanceMode',
+          'maintenanceMessage', 'disabledBuiltInSections', 'siteTagline',
+          'syncedByUid', 'syncedAt'
+        ]) &&
+        data.announcementBanner is string && data.announcementBanner.size() <= 400 &&
+        data.requireManualApproval is bool &&
+        data.maintenanceMode is bool &&
+        data.maintenanceMessage is string && data.maintenanceMessage.size() <= 400 &&
+        isValidBoundedSectionList(data.disabledBuiltInSections) &&
+        data.siteTagline is string && data.siteTagline.size() <= 200 &&
+        isValidId(data.syncedByUid) &&
+        data.syncedByUid == request.auth.uid &&
+        data.syncedAt is timestamp &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidEhaSignupRequest(data, requestId) {
+      return data.keys().hasAll([
+          'requestId', 'uid', 'email', 'name', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'requestId', 'uid', 'email', 'username', 'name', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.requestId) &&
+        data.requestId == requestId &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        (!('username' in data) || (data.username is string && data.username.size() <= 80)) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.status is string && data.status in ['pending', 'approved', 'rejected'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Bootstrapped admin marker collection
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(adminUid) &&
+        isBootstrappedAdminEmail() &&
+        isValidAdminMarker(incoming(), adminUid);
+      allow update: if isValidId(adminUid) &&
+        isBootstrappedAdminEmail() &&
+        isValidAdminMarker(incoming(), adminUid) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['syncedAt']);
+      allow delete: if false;
+    }
+
+    // Authenticated user cloud profile
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdminEmail() || (isVerifiedUser() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserCloudProfile(incoming(), userId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().role == 'user' || (incoming().role == 'admin' && isBootstrappedAdminEmail()));
+      allow update: if isValidId(userId) &&
+        isValidUserCloudProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Admin-only persistent cross-publish EHA user vault
+    match /eha_vault_users/{recordId} {
+      allow get: if isValidId(recordId) && isAdmin();
+      allow list: if isBootstrappedAdminEmail();
+      allow create: if isValidId(recordId) &&
+        isAdmin() &&
+        isValidEhaVaultUser(incoming(), recordId);
+      allow update: if isValidId(recordId) &&
+        isAdmin() &&
+        isValidEhaVaultUser(incoming(), recordId) &&
+        incoming().recordId == existing().recordId &&
+        incoming().userCreatedAt == existing().userCreatedAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'username', 'name', 'bio', 'specialty', 'avatarUrl',
+          'role', 'passwordHash', 'passcodeEnc', 'recoveryCodeHash',
+          'subscriptionMonths', 'subscriptionStartedAt', 'subscriptionExpiresAt',
+          'isActive', 'approvalStatus', 'allowedSections', 'lastActiveAt',
+          'syncedByUid', 'syncedAt'
+        ]);
+      allow delete: if isValidId(recordId) && isAdmin();
+    }
+
+    // Admin-only persistent custom features vault
+    match /eha_vault_features/{featureId} {
+      allow get: if isValidId(featureId) && isAdmin();
+      allow list: if isBootstrappedAdminEmail();
+      allow create: if isValidId(featureId) &&
+        isAdmin() &&
+        isValidEhaVaultFeature(incoming(), featureId);
+      allow update: if isValidId(featureId) &&
+        isAdmin() &&
+        isValidEhaVaultFeature(incoming(), featureId) &&
+        incoming().featureId == existing().featureId &&
+        incoming().featureCreatedAt == existing().featureCreatedAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'slug', 'titleAr', 'titleEn', 'description', 'sectionUrl',
+          'iconName', 'createdBy', 'syncedByUid', 'syncedAt'
+        ]);
+      allow delete: if isValidId(featureId) && isAdmin();
+    }
+
+    // Admin-only persistent site settings vault
+    match /eha_vault_settings/{settingId} {
+      allow get: if isValidId(settingId) && isAdmin();
+      allow list: if isBootstrappedAdminEmail();
+      allow create: if isValidId(settingId) &&
+        isAdmin() &&
+        isValidEhaVaultSettings(incoming());
+      allow update: if isValidId(settingId) &&
+        isAdmin() &&
+        isValidEhaVaultSettings(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'announcementBanner', 'requireManualApproval', 'maintenanceMode',
+          'maintenanceMessage', 'disabledBuiltInSections', 'siteTagline',
+          'syncedByUid', 'syncedAt'
+        ]);
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // Real-time pending signup request queue for verified Google users
+    match /eha_signup_requests/{requestId} {
+      allow get: if isValidId(requestId) && (isAdmin() || (isVerifiedUser() && existing().uid == request.auth.uid));
+      allow list: if isBootstrappedAdminEmail() || (isVerifiedUser() && resource.data.uid == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(requestId) &&
+        isValidEhaSignupRequest(incoming(), requestId) &&
+        incoming().uid == request.auth.uid &&
+        request.auth.token.email != null &&
+        incoming().email == request.auth.token.email &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(requestId) &&
+        isValidEhaSignupRequest(incoming(), requestId) &&
+        isAdmin() &&
+        incoming().requestId == existing().requestId &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+  }
+}

@@ -1,0 +1,369 @@
+{
+  "entities": {
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Trusted administrator marker document keyed by verified admin UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "syncedAt"]
+    },
+    "UserCloudProfile": {
+      "title": "UserCloudProfile",
+      "description": "Cloud profile metadata for authenticated EHA users.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "EhaVaultUser": {
+      "title": "EhaVaultUser",
+      "description": "Persistent cross-deployment user account record managed strictly by the platform admin.",
+      "type": "object",
+      "properties": {
+        "recordId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "bio": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "specialty": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 120000
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"]
+        },
+        "passwordHash": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 300
+        },
+        "passcodeEnc": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "recoveryCodeHash": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "subscriptionMonths": {
+          "type": "number"
+        },
+        "subscriptionStartedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "subscriptionExpiresAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["approved", "pending", "rejected"]
+        },
+        "allowedSections": {
+          "type": "array"
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "userCreatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "syncedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "recordId",
+        "email",
+        "name",
+        "role",
+        "passwordHash",
+        "isActive",
+        "approvalStatus",
+        "userCreatedAt",
+        "syncedByUid",
+        "syncedAt"
+      ]
+    },
+    "EhaVaultFeature": {
+      "title": "EhaVaultFeature",
+      "description": "Persistent custom feature added by the admin.",
+      "type": "object",
+      "properties": {
+        "featureId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "titleAr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "titleEn": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "sectionUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "iconName": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "featureCreatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "syncedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "featureId",
+        "slug",
+        "titleAr",
+        "titleEn",
+        "description",
+        "sectionUrl",
+        "iconName",
+        "createdBy",
+        "featureCreatedAt",
+        "syncedByUid",
+        "syncedAt"
+      ]
+    },
+    "EhaVaultSettings": {
+      "title": "EhaVaultSettings",
+      "description": "Global site-wide control center configuration managed by the admin.",
+      "type": "object",
+      "properties": {
+        "announcementBanner": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "requireManualApproval": {
+          "type": "boolean"
+        },
+        "maintenanceMode": {
+          "type": "boolean"
+        },
+        "maintenanceMessage": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "disabledBuiltInSections": {
+          "type": "array"
+        },
+        "siteTagline": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "syncedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "announcementBanner",
+        "requireManualApproval",
+        "maintenanceMode",
+        "maintenanceMessage",
+        "disabledBuiltInSections",
+        "siteTagline",
+        "syncedByUid",
+        "syncedAt"
+      ]
+    },
+    "EhaSignupRequest": {
+      "title": "EhaSignupRequest",
+      "description": "Real-time pending account registration request created by verified Google users and reviewed by the platform admin.",
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "requestId",
+        "uid",
+        "email",
+        "name",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Bootstrapped administrator document keyed by UID."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserCloudProfile" },
+      "description": "Authenticated user's private cloud profile document."
+    },
+    "/eha_vault_users/{recordId}": {
+      "schema": { "$ref": "#/entities/EhaVaultUser" },
+      "description": "Admin-only persistent cloud mirror of EHA platform accounts and credentials."
+    },
+    "/eha_vault_features/{featureId}": {
+      "schema": { "$ref": "#/entities/EhaVaultFeature" },
+      "description": "Admin-only persistent cloud mirror of custom platform features."
+    },
+    "/eha_vault_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/EhaVaultSettings" },
+      "description": "Admin-only persistent cloud mirror of site-wide control settings."
+    },
+    "/eha_signup_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/EhaSignupRequest" },
+      "description": "Real-time cross-container queue of pending account requests awaiting admin review."
+    }
+  }
+}
