@@ -6,6 +6,7 @@ import {
   FileText,
   FileUp,
   Film,
+  Globe2,
   ImagePlus,
   Presentation,
   RefreshCw,
@@ -77,6 +78,8 @@ const CARD_ACCENTS = [
 
 interface MedicalSummarySectionProps {
   onSendToVideo: (title: string, slides: EducationalSlide[]) => void;
+  externalPubMedSeed?: {topic: string; token: number} | null;
+  onOpenResearch?: (topic?: string) => void;
 }
 
 interface MedicalDraftState {
@@ -84,6 +87,7 @@ interface MedicalDraftState {
   depth: 'concise' | 'detailed';
   outputLanguage: 'bilingual' | 'ar' | 'en';
   generateAiVisual: boolean;
+  includePubMed?: boolean;
   uploadedDocMeta: {name: string; sizeMb: number; pages: number} | null;
   summary: MedicalSummaryData | null;
   infographicUrl: string | null;
@@ -92,11 +96,16 @@ interface MedicalDraftState {
 
 const MEDICAL_DRAFT_KEY = 'medical_summary_v1';
 
-export function MedicalSummarySection({onSendToVideo}: MedicalSummarySectionProps) {
+export function MedicalSummarySection({
+  onSendToVideo,
+  externalPubMedSeed,
+  onOpenResearch,
+}: MedicalSummarySectionProps) {
   const docInputRef = useRef<HTMLInputElement>(null);
   const imgInputRef = useRef<HTMLInputElement>(null);
   const pollTimerRef = useRef<number | null>(null);
   const hydratedRef = useRef(false);
+  const lastSeedTokenRef = useRef<number | null>(null);
 
   const [topicInput, setTopicInput] = useState(MEDICAL_TOPIC_PRESETS[0].topic);
   const [depth, setDepth] = useState<'concise' | 'detailed'>('concise');
@@ -104,6 +113,7 @@ export function MedicalSummarySection({onSendToVideo}: MedicalSummarySectionProp
     'bilingual'
   );
   const [generateAiVisual, setGenerateAiVisual] = useState(false);
+  const [includePubMed, setIncludePubMed] = useState(true);
 
   const [uploadedDocMeta, setUploadedDocMeta] = useState<{
     name: string;
@@ -239,6 +249,8 @@ export function MedicalSummarySection({onSendToVideo}: MedicalSummarySectionProp
       if (draft.outputLanguage) setOutputLanguage(draft.outputLanguage);
       if (typeof draft.generateAiVisual === 'boolean')
         setGenerateAiVisual(draft.generateAiVisual);
+      if (typeof draft.includePubMed === 'boolean')
+        setIncludePubMed(draft.includePubMed);
       if (draft.uploadedDocMeta) setUploadedDocMeta(draft.uploadedDocMeta);
       if (draft.summary) setSummary(draft.summary);
       if (draft.infographicUrl) setInfographicUrl(draft.infographicUrl);
@@ -278,12 +290,26 @@ export function MedicalSummarySection({onSendToVideo}: MedicalSummarySectionProp
   }, []);
 
   useEffect(() => {
+    if (
+      externalPubMedSeed &&
+      externalPubMedSeed.topic.trim() &&
+      externalPubMedSeed.token !== lastSeedTokenRef.current
+    ) {
+      lastSeedTokenRef.current = externalPubMedSeed.token;
+      setTopicInput(externalPubMedSeed.topic.trim());
+      setIncludePubMed(true);
+      setClearedNotice('تم تجهيز الموضوع مع تفعيل الربط التلقائي بأحدث أبحاث PubMed والمجلات العلمية.');
+    }
+  }, [externalPubMedSeed]);
+
+  useEffect(() => {
     if (!hydratedRef.current) return;
     saveLocalDraft<MedicalDraftState>(MEDICAL_DRAFT_KEY, {
       topicInput,
       depth,
       outputLanguage,
       generateAiVisual,
+      includePubMed,
       uploadedDocMeta,
       summary,
       infographicUrl,
@@ -294,6 +320,7 @@ export function MedicalSummarySection({onSendToVideo}: MedicalSummarySectionProp
     depth,
     outputLanguage,
     generateAiVisual,
+    includePubMed,
     uploadedDocMeta,
     summary,
     infographicUrl,
@@ -393,6 +420,7 @@ export function MedicalSummarySection({onSendToVideo}: MedicalSummarySectionProp
         depth,
         dialect: 'iraqi',
         language: outputLanguage,
+        includePubMed,
         images: uploadedImages.map((img) => ({
           base64: img.base64,
           mimeType: img.mimeType,
@@ -610,6 +638,35 @@ export function MedicalSummarySection({onSendToVideo}: MedicalSummarySectionProp
               ))}
             </div>
           </div>
+
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-[#A7F3D0] dark:border-[#047857] bg-[#ECFDF5] dark:bg-[#064E3B]/30 px-3.5 py-2.5 cursor-pointer">
+            <div className="space-y-0.5">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-[#065F46] dark:text-[#6EE7B7]">
+                <Globe2 className="h-3.5 w-3.5" />
+                <span>تضمين أبحاث PubMed والمجلات العلمية</span>
+              </span>
+              <span className="block text-[11px] text-[#047857] dark:text-[#A7F3D0]">
+                جلب أحدث الدراسات الموثقة وتضمين أرقام PMID داخل الملخص
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={includePubMed}
+              onChange={(e) => setIncludePubMed(e.target.checked)}
+              className="h-4 w-4 accent-[#2E6B3E]"
+            />
+          </label>
+
+          {onOpenResearch && (
+            <button
+              type="button"
+              onClick={() => onOpenResearch(topicInput.trim().slice(0, 80))}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#E5D9AD] dark:border-[#4B3E22] bg-[#FCF8E8] dark:bg-[#161209] px-3 py-2 text-xs font-bold text-[#8A6212] dark:text-[#FBBF24] hover:border-[#9E7316] cursor-pointer"
+            >
+              <Globe2 className="h-3.5 w-3.5" />
+              <span>تصفح وترجمة أبحاث PubMed مباشرة</span>
+            </button>
+          )}
 
           <label className="flex items-center justify-between gap-2 rounded-lg border border-[#E2E8F0] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F172A] px-3.5 py-2.5 cursor-pointer">
             <span className="text-xs font-semibold text-[#0F172A] dark:text-[#E2E8F0]">

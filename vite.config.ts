@@ -3,22 +3,17 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(({command}) => {
+export default defineConfig(async ({command}) => {
   const buildId =
     process.env.EHA_BUILD_ID ||
     (command === 'build' ? new Date().toISOString() : 'eha-dev-stable');
-  return {
-    define: {
-      __EHA_BUILD_ID__: JSON.stringify(buildId),
-    },
-    plugins: [
-      react(),
-      tailwindcss(),
-      ...(command === 'build'
-        ? [
-            VitePWA({
+
+  const pwaPlugins = [];
+  if (command === 'build') {
+    const {VitePWA} = await import('vite-plugin-pwa');
+    pwaPlugins.push(
+      VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
           'icon.svg',
@@ -63,32 +58,15 @@ export default defineConfig(({command}) => {
           skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,
-          navigateFallback: '/index.html',
+          navigateFallback: null,
           navigateFallbackDenylist: [/^\/api\//],
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['assets/**/*.{js,css,woff,woff2}', '*.{ico,png,svg}'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           runtimeCaching: [
             {
+              // Never cache HTML navigations so proxy warmup/loading pages are NEVER persisted
               urlPattern: ({request}) => request.mode === 'navigate',
-              handler: 'NetworkFirst',
-              options: {
-                cacheName: 'eha-pages-live',
-                networkTimeoutSeconds: 4,
-              },
-            },
-            {
-              urlPattern: /^\/api\/(features|site-settings|curriculum\/.*|study\/.*|profile\/me|shared-lectures)$/i,
-              method: 'GET',
-              handler: 'NetworkFirst',
-              options: {
-                cacheName: 'eha-api-read-cache',
-                networkTimeoutSeconds: 3,
-                expiration: {
-                  maxEntries: 80,
-                  maxAgeSeconds: 60 * 60 * 24 * 7,
-                },
-                cacheableResponse: {statuses: [200]},
-              },
+              handler: 'NetworkOnly',
             },
             {
               urlPattern: /^\/api\/.*/i,
@@ -120,12 +98,24 @@ export default defineConfig(({command}) => {
             },
           ],
         },
-              devOptions: {
-                enabled: false,
-              },
-            }),
-          ]
-        : []),
+        devOptions: {
+          enabled: false,
+        },
+      })
+    );
+  }
+
+  return {
+    define: {
+      __EHA_BUILD_ID__: JSON.stringify(buildId),
+    },
+    optimizeDeps: {
+      entries: ['index.html', 'src/main.tsx'],
+    },
+    plugins: [
+      react(),
+      tailwindcss(),
+      ...pwaPlugins,
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds, and writes .build-id for auto-update checks.

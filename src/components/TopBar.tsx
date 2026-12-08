@@ -11,6 +11,7 @@ import {
   FileUp,
   Film,
   FolderOpen,
+  Globe2,
   ImagePlus,
   Languages,
   Layers,
@@ -129,6 +130,7 @@ export type SectionId =
   | 'file-compressor'
   | 'video-to-slides'
   | 'ppt-studio'
+  | 'research'
   | 'users';
 
 export interface CustomFeatureItem {
@@ -173,6 +175,7 @@ const PRODUCTIVITY_ITEMS: {id: SectionId; label: string; icon: typeof Mic}[] = [
   {id: 'handout', label: 'تلخيص الملازم', icon: FileUp},
   {id: 'transcribe', label: 'تفريغ المحاضرات', icon: AudioLines},
   {id: 'medical', label: 'الملخصات الطبية', icon: Stethoscope},
+  {id: 'research', label: 'أحدث الأبحاث (PubMed)', icon: Globe2},
   {id: 'video', label: 'الفيديو التعليمي', icon: Film},
   {id: 'cartoon', label: 'أفلام الكارتون التعليمية', icon: Clapperboard},
   {id: 'images', label: 'توليد الصور الإبداعية', icon: ImagePlus},

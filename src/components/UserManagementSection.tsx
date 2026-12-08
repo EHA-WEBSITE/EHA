@@ -101,6 +101,7 @@ const BUILTIN_SECTION_OPTIONS: Array<{id: string; label: string; group: 'medical
   {id: 'handout', label: 'تلخيص الملازم', group: 'tools'},
   {id: 'transcribe', label: 'تفريغ المحاضرات', group: 'tools'},
   {id: 'medical', label: 'الملخصات الطبية', group: 'tools'},
+  {id: 'research', label: 'أحدث الأبحاث (PubMed)', group: 'tools'},
   {id: 'video', label: 'الفيديو التعليمي', group: 'tools'},
   {id: 'cartoon', label: 'أفلام الكارتون التعليمية', group: 'tools'},
   {id: 'images', label: 'توليد الصور الإبداعية', group: 'tools'},
@@ -221,6 +222,7 @@ export function UserManagementSection({
   });
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [vaultBusy, setVaultBusy] = useState(false);
+  const [sourceZipBusy, setSourceZipBusy] = useState(false);
   const vaultFileRef = useRef<HTMLInputElement | null>(null);
   const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
 
@@ -518,6 +520,33 @@ export function UserManagementSection({
       setErrorMessage(err instanceof Error ? err.message : 'تعذر تصدير الخزنة.');
     } finally {
       setVaultBusy(false);
+    }
+  };
+
+  const handleExportSourceZip = async () => {
+    setSourceZipBusy(true);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      const res = await apiFetch('/api/admin/export-source-zip');
+      if (!res.ok) {
+        const errData = await safeReadJson<{error?: string}>(res, {});
+        throw new Error(errData.error || 'تعذر تجهيز ملف الكود المضغوط.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `eha-source-code-${new Date().toISOString().slice(0, 10)}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setSuccessMessage('تم تنزيل ملف الكود الكامل للبرنامج بصيغة مضغوطة بنجاح.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'تعذر تنزيل الكود المضغوط.');
+    } finally {
+      setSourceZipBusy(false);
     }
   };
 
@@ -1930,6 +1959,19 @@ export function UserManagementSection({
             >
               <Download className="h-3.5 w-3.5" />
               <span>تصدير خزنة المستخدمين JSON</span>
+            </button>
+            <button
+              type="button"
+              disabled={sourceZipBusy}
+              onClick={handleExportSourceZip}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#7C3AED] hover:bg-[#6D28D9] px-3.5 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+            >
+              {sourceZipBusy ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>{sourceZipBusy ? 'جاري ضغط الكود...' : 'تحميل كود البرنامج الكامل ZIP'}</span>
             </button>
             <button
               type="button"

@@ -50,6 +50,8 @@ async function checkServerVersionAndRefresh() {
   try {
     const res = await fetch(`/api/version?t=${Date.now()}`, {cache: 'no-store'});
     if (!res.ok) return;
+    const ctype = res.headers.get('content-type') || '';
+    if (!ctype.includes('application/json')) return;
     const data = await safeReadJson<{buildId?: string}>(res, {});
     if (
       data.buildId &&
@@ -68,6 +70,12 @@ async function checkServerVersionAndRefresh() {
 }
 
 if (typeof window !== 'undefined') {
+  try {
+    if (window.caches && caches.delete) {
+      void caches.delete('eha-pages-live');
+      void caches.delete('eha-api-read-cache');
+    }
+  } catch {}
   void checkServerVersionAndRefresh();
   window.addEventListener('focus', () => {
     void checkServerVersionAndRefresh();

@@ -66,6 +66,8 @@ export interface SiteSearchResult {
     | 'downloader'
     | 'video-summary'
     | 'video-to-slides'
+    | 'ppt-studio'
+    | 'research'
     | 'users';
   topicId?: string;
   departmentId?: string;
@@ -103,9 +105,25 @@ const STATIC_TOOL_ENTRIES: Array<SiteSearchResult & {keywords: string[]}> = [
     id: 'tool-medical',
     sectionId: 'medical',
     title: 'الملخصات الطبية المخصصة',
-    subtitle: 'تحويل أي نص أو PDF أو صور طبية لملخص سريري شامل وجداول مقارنة',
+    subtitle: 'تحويل أي نص أو PDF أو صور طبية لملخص سريري شامل مع تضمين أبحاث PubMed',
     groupLabel: 'أدوات الإنتاج والتلخيص',
-    keywords: ['ملخص طبي', 'medical summary', 'slides'],
+    keywords: ['ملخص طبي', 'medical summary', 'slides', 'pubmed'],
+  },
+  {
+    id: 'tool-research',
+    sectionId: 'research',
+    title: 'أحدث الأبحاث العلمية (PubMed & المجلات المحكمة)',
+    subtitle: 'بحث وقراءة أحدث أبحاث NEJM و Lancet و JAMA و Cochrane بالعربية أو الإنجليزية أو مكس وتلخيصها',
+    groupLabel: 'أدوات الإنتاج والتلخيص',
+    keywords: ['ابحاث', 'أبحاث', 'pubmed', 'research', 'journal', 'nejm', 'lancet', 'cochrane', 'ترجمة'],
+  },
+  {
+    id: 'tool-ppt-studio',
+    sectionId: 'ppt-studio',
+    title: 'مولد العروض التقديمية PPT',
+    subtitle: 'قوالب Canva وانتقالات Morph حقيقية مع اختيار العربية RTL أو الإنجليزية LTR',
+    groupLabel: 'أدوات الإنتاج والتلخيص',
+    keywords: ['بوربوينت', 'powerpoint', 'pptx', 'slides', 'canva', 'morph'],
   },
   {
     id: 'tool-video',

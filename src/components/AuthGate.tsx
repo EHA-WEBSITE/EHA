@@ -172,7 +172,7 @@ export function AuthGate({onAuthenticated}: AuthGateProps) {
       .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
       .trim();
 
-  const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs = 15000) => {
+  const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs = 25000) => {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {

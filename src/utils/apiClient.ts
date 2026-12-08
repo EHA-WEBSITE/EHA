@@ -100,7 +100,7 @@ export async function safeReadJson<T = Record<string, unknown>>(
   if (ctype.includes('text/html') || trimmed.startsWith('<')) {
     if (fallback !== undefined) return fallback;
     return {
-      error: 'استجاب الخادم بصفحة ويب مؤقتة أثناء إعادة التشغيل. يرجى إعادة المحاولة بعد لحظات.',
+      error: 'تعذر استلام استجابة صالحة من الخادم حالياً، حاول مرة أخرى.',
     } as T;
   }
   try {
@@ -158,7 +158,7 @@ export async function apiFetch(
   const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const method = (init.method || 'GET').toUpperCase();
   const isApiCall = urlStr.includes('/api/');
-  const maxAttempts = method === 'GET' ? 3 : 2;
+  const maxAttempts = method === 'GET' ? 5 : 4;
 
   let lastResponse: Response | null = null;
   let lastError: unknown;
@@ -192,20 +192,21 @@ export async function apiFetch(
       if (timeoutId) clearTimeout(timeoutId);
       lastResponse = response;
 
-      // Guard against transient 502/503/504 OR proxy returning HTML <!doctype html> during server reboot
+      // Guard against transient 429/502/503/504 OR proxy returning HTML <!doctype html> during server reboot
       const htmlGlitch = isApiCall && isHtmlProxyResponse(response);
-      if ((response.status >= 502 && response.status <= 504) || htmlGlitch) {
-        if (attempt + 1 < 4 && !init.signal?.aborted) {
-          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+      if (response.status === 429 || (response.status >= 502 && response.status <= 504) || htmlGlitch) {
+        if (attempt + 1 < maxAttempts && !init.signal?.aborted) {
+          const waitMs = htmlGlitch ? 1800 : 1200 * (attempt + 1);
+          await new Promise((r) => setTimeout(r, waitMs));
           continue;
         }
         if (htmlGlitch) {
           return new Response(
             JSON.stringify({
-              error: 'الخادم يمر بلحظة إعادة تشغيل أو ضغط مؤقت، حاول مرة أخرى بعد ثوانٍ.',
+              error: 'تعذر إكمال الاتصال بالخادم حالياً، حاول الضغط مرة أخرى.',
             }),
             {
-              status: response.status >= 400 ? response.status : 503,
+              status: response.status >= 400 ? response.status : 500,
               statusText: 'Service Temporarily Unavailable',
               headers: {'Content-Type': 'application/json; charset=utf-8'},
             }

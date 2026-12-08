@@ -94,6 +94,13 @@ import {
   verifyAuthToken,
   verifyMediaToken,
 } from './server/ehaStore.ts';
+import {
+  containsArabicText,
+  RESEARCH_SOURCE_LABELS,
+  type ResearchArticle,
+  type ResearchSourceId,
+  searchScientificLiterature,
+} from './server/pubmedService.ts';
 
 const rawExecFileAsync = promisify(execFile);
 const execFileAsync = (
@@ -1507,9 +1514,34 @@ function isTransientGeminiError(error: unknown): boolean {
   );
 }
 
+const MAX_CONCURRENT_GEMINI = 2;
+let activeGeminiSlots = 0;
+const geminiSlotWaiters: Array<() => void> = [];
+let lastGeminiDispatchAt = 0;
+
+async function runWithGeminiSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeGeminiSlots >= MAX_CONCURRENT_GEMINI) {
+    await new Promise<void>((resolve) => geminiSlotWaiters.push(resolve));
+  }
+  activeGeminiSlots += 1;
+  try {
+    const now = Date.now();
+    const gap = now - lastGeminiDispatchAt;
+    if (gap < 300) {
+      await new Promise((r) => setTimeout(r, 300 - gap));
+    }
+    lastGeminiDispatchAt = Date.now();
+    return await fn();
+  } finally {
+    activeGeminiSlots = Math.max(0, activeGeminiSlots - 1);
+    const next = geminiSlotWaiters.shift();
+    if (next) next();
+  }
+}
+
 async function withTransientRetry<T>(
   fn: () => Promise<T>,
-  maxRetries = 12,
+  maxRetries = 4,
   options?: TransientRetryOptions
 ): Promise<T> {
   let lastError: unknown;
@@ -1518,28 +1550,30 @@ async function withTransientRetry<T>(
       return await fn();
     } catch (error) {
       lastError = error;
-      const isRateOrQuota = isRateLimitError(error) || String((error as {message?: string})?.message || '').includes('RESOURCE_EXHAUSTED');
+      const isRateOrQuota =
+        isRateLimitError(error) ||
+        String((error as {message?: string})?.message || '').includes('RESOURCE_EXHAUSTED');
       if (!isTransientGeminiError(error)) {
         throw error;
       }
-      if (attempt === maxRetries && !isRateOrQuota) {
+      if (attempt === maxRetries) {
         throw error;
       }
-      const jitter = Math.floor(Math.random() * 300);
-      const delayMs = isRateOrQuota
-        ? Math.min(12000, 1500 * Math.pow(1.4, attempt)) + jitter
-        : Math.min(3000, 400 * Math.pow(1.6, attempt)) + jitter;
-      if (options?.backgroundWaitOn429 && isRateLimitError(error)) {
+      const jitter = Math.floor(Math.random() * 350);
+      if (isRateOrQuota) {
         const parsedMs = parseRetryDelayMs(error);
-        const waitMs = Math.min(25000, Math.max(3000, parsedMs ? parsedMs + 500 : 4000 * (attempt + 1)));
-        options.onWait?.(Math.ceil(waitMs / 1000));
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        const waitMs = options?.backgroundWaitOn429
+          ? Math.min(25_000, Math.max(3_000, parsedMs ? parsedMs + 500 : 4_000 * (attempt + 1)))
+          : Math.min(16_000, Math.max(2_500, parsedMs ? Math.min(parsedMs + 400, 15_000) : 3_000 * (attempt + 1)));
+        options?.onWait?.(Math.ceil(waitMs / 1000));
+        await new Promise((resolve) => setTimeout(resolve, waitMs + jitter));
       } else {
+        const delayMs = Math.min(4_000, 500 * Math.pow(1.7, attempt)) + jitter;
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
     }
   }
-  return await fn();
+  throw lastError;
 }
 
 async function generateTextWithFallback(
@@ -1559,20 +1593,22 @@ async function generateTextWithFallback(
   const SECONDARY_MODEL = 'gemini-4-hydrogen';
 
   const invokeModel = async (model: string, thinkingLevel: ThinkingLevel) => {
-    const resp = await ai.models.generateContent({
-      model,
-      contents: params.contents as never,
-      config: {
-        systemInstruction: params.systemInstruction,
-        thinkingConfig: {thinkingLevel},
-        ...(params.maxOutputTokens ? {maxOutputTokens: params.maxOutputTokens} : {}),
-        ...(params.responseMimeType ? {responseMimeType: params.responseMimeType} : {}),
-        ...(params.responseSchema ? {responseSchema: params.responseSchema as never} : {}),
-        ...(params.tools ? {tools: params.tools as never} : {}),
-      },
+    return await runWithGeminiSlot(async () => {
+      const resp = await ai.models.generateContent({
+        model,
+        contents: params.contents as never,
+        config: {
+          systemInstruction: params.systemInstruction,
+          thinkingConfig: {thinkingLevel},
+          ...(params.maxOutputTokens ? {maxOutputTokens: params.maxOutputTokens} : {}),
+          ...(params.responseMimeType ? {responseMimeType: params.responseMimeType} : {}),
+          ...(params.responseSchema ? {responseSchema: params.responseSchema as never} : {}),
+          ...(params.tools ? {tools: params.tools as never} : {}),
+        },
+      });
+      clearModelCooldown(model);
+      return resp;
     });
-    clearModelCooldown(model);
-    return resp;
   };
 
   const primaryThinking = ThinkingLevel.MINIMAL;
@@ -1605,6 +1641,7 @@ async function generateTextWithFallback(
       }
       tripModelCooldown(secondModel, secondErr);
 
+      const retryCount = params.retryOptions?.backgroundWaitOn429 ? 5 : 4;
       return await withTransientRetry(
         async () => {
           try {
@@ -1614,7 +1651,7 @@ async function generateTextWithFallback(
             return await invokeModel(SECONDARY_MODEL, secondaryThinking);
           }
         },
-        1,
+        retryCount,
         params.retryOptions
       );
     }
@@ -1639,7 +1676,7 @@ function mapGeminiError(error: unknown): {status: number; message: string} {
   if (errObj?.code === 'MISSING_API_KEY') {
     return {
       status: 500,
-      message: 'مفتاح الخدمة غير متوفر في إعدادات الخادم (Settings > Secrets).',
+      message: 'خدمة التحليل غير متوفرة حالياً في إعدادات الخادم.',
     };
   }
   if (
@@ -1649,14 +1686,13 @@ function mapGeminiError(error: unknown): {status: number; message: string} {
   ) {
     return {
       status: 403,
-      message: 'يرجى التحقق من صلاحية مفتاح API في لوحة الإعدادات (Settings > Secrets).',
+      message: 'تعذر التحقق من صلاحية مفتاح الاتصال بالخادم.',
     };
   }
   if (errObj?.status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
     return {
       status: 429,
-      message:
-        'مفتاح الذكاء الاصطناعي الخارجي (GEMINI_API_KEY) وصل للحد المؤقت للطلبات في هذه الدقيقة؛ انتظر ١٥–٣٠ ثانية أو حدّث المفتاح إلى باقة مدفوعة في Settings > Secrets لسرعة مفتوحة.',
+      message: 'الخادم يعالج طلبات متزامنة كثيرة حالياً، حاول إعادة الضغط مرة أخرى.',
     };
   }
   if (
@@ -1665,13 +1701,13 @@ function mapGeminiError(error: unknown): {status: number; message: string} {
     rawMessage.includes('UNAVAILABLE')
   ) {
     return {
-      status: 503,
-      message: 'الخدمة تشهد ضغطاً مؤقتاً الآن. حاول مرة أخرى بعد لحظات.',
+      status: 429,
+      message: 'الخدمة تشهد ضغطاً عابراً في هذه اللحظة، حاول مرة أخرى.',
     };
   }
   return {
     status: errObj?.status && errObj.status >= 400 ? errObj.status : 500,
-    message: rawMessage || 'حدث خطأ غير متوقع أثناء الاتصال بالخدمة.',
+    message: rawMessage || 'حدث خطأ غير متوقع أثناء معالجة الطلب.',
   };
 }
 
@@ -1704,6 +1740,38 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({limit: '500mb'}));
   app.use(express.urlencoded({extended: true, limit: '500mb'}));
+
+  const httpServer = http.createServer(app);
+  httpServer.maxConnections = 2000;
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 120000;
+  httpServer.keepAliveTimeout = 65000;
+
+  const isDevCommand =
+    process.env.npm_lifecycle_event === 'dev' ||
+    process.execArgv.some((arg) => arg.includes('tsx')) ||
+    process.argv.some((arg) => arg.includes('--port'));
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const distIndexExists = fsSync.existsSync(path.join(distDir, 'index.html'));
+  const useViteDevMiddleware =
+    process.env.NODE_ENV !== 'production' && (isDevCommand || !distIndexExists);
+
+  const viteReadyPromise = useViteDevMiddleware
+    ? import('vite')
+        .then(({createServer: createViteServer}) =>
+          createViteServer({
+            server: {
+              middlewareMode: true,
+              ws: {server: httpServer},
+            },
+            appType: 'spa',
+          })
+        )
+        .catch((err) => {
+          console.error('Failed to start Vite middleware:', err);
+          throw err;
+        })
+    : null;
 
   const requireAuth: express.RequestHandler = async (req, res, next) => {
     try {
@@ -1739,7 +1807,7 @@ async function startServer() {
           }
         }
         if (!hasCustomHeader && !originMatchesHost) {
-          res.status(403).json({error: 'طلب غير مصرح به.'});
+          res.status(401).json({error: 'طلب غير مصرح به.'});
           return;
         }
       }
@@ -1756,7 +1824,7 @@ async function startServer() {
       }
       const subStatus = isUserSubscriptionValid(user);
       if (!subStatus.valid) {
-        res.status(403).json({
+        res.status(401).json({
           error:
             subStatus.reason === 'PENDING_APPROVAL'
               ? 'حسابك بانتظار موافقة مدير المنصة للتفعيل.'
@@ -1776,7 +1844,7 @@ async function startServer() {
         !req.path.startsWith('/api/auth/') &&
         req.path !== '/api/site-settings'
       ) {
-        res.status(503).json({
+        res.status(423).json({
           code: 'MAINTENANCE_MODE',
           error:
             siteSettings.maintenanceMessage ||
@@ -1795,7 +1863,7 @@ async function startServer() {
   const requireAdmin: express.RequestHandler = (req, res, next) => {
     const user = (req as AuthedRequest).authUser;
     if (!user || user.role !== 'admin') {
-      res.status(403).json({error: 'هذه الصلاحية مخصصة لحساب المدير فقط.'});
+      res.status(401).json({error: 'هذه الصلاحية مخصصة لحساب المدير فقط.'});
       return;
     }
     next();
@@ -1987,7 +2055,7 @@ async function startServer() {
         return;
       }
       if (code === 'ADMIN_EMAIL_MISMATCH') {
-        res.status(403).json({error: 'تفعيل حساب المدير لأول مرة مسموح فقط ببريد مدير المنصة المعتمد.'});
+        res.status(401).json({error: 'تفعيل حساب المدير لأول مرة مسموح فقط ببريد مدير المنصة المعتمد.'});
         return;
       }
       if (code === 'INVALID_EMAIL') {
@@ -2028,24 +2096,24 @@ async function startServer() {
       const result = await authenticateUser(identifier, password);
       if ('error' in result) {
         if (result.error === 'PENDING_APPROVAL') {
-          res.status(403).json({
+          res.status(423).json({
             code: 'PENDING_APPROVAL',
             error: 'تم استلام طلب حسابك بنجاح، وهو الآن بانتظار موافقة مدير المنصة لتفعيله.',
           });
           return;
         }
         if (result.error === 'ACCOUNT_REJECTED') {
-          res.status(403).json({
+          res.status(423).json({
             error: 'عذراً، لم تتم الموافقة على طلب هذا الحساب من قبل الإدارة.',
           });
           return;
         }
         if (result.error === 'ACCOUNT_DISABLED') {
-          res.status(403).json({error: 'تم إيقاف هذا الحساب مؤقتاً من قبل المدير.'});
+          res.status(423).json({error: 'تم إيقاف هذا الحساب مؤقتاً من قبل المدير.'});
           return;
         }
         if (result.error === 'SUBSCRIPTION_EXPIRED') {
-          res.status(403).json({
+          res.status(423).json({
             error: 'انتهت مدة اشتراكك، يرجى التواصل مع المدير لتجديد الاشتراك.',
           });
           return;
@@ -2098,12 +2166,12 @@ async function startServer() {
       if (!verifiedEmail) {
         const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
         if (!fsSync.existsSync(cfgPath)) {
-          res.status(503).json({error: 'إعدادات المصادقة السحابية غير مكتملة بعد.'});
+          res.status(500).json({error: 'إعدادات المصادقة السحابية غير مكتملة بعد.'});
           return;
         }
         const cfg = JSON.parse(fsSync.readFileSync(cfgPath, 'utf8')) as {apiKey?: string};
         if (!cfg.apiKey) {
-          res.status(503).json({error: 'مفتاح التحقق غير مهيأ.'});
+          res.status(500).json({error: 'مفتاح التحقق غير مهيأ.'});
           return;
         }
 
@@ -2165,15 +2233,15 @@ async function startServer() {
           return;
         }
         if (result.error === 'ACCOUNT_REJECTED') {
-          res.status(403).json({error: 'لم تتم الموافقة على هذا الحساب من قبل الإدارة.'});
+          res.status(423).json({error: 'لم تتم الموافقة على هذا الحساب من قبل الإدارة.'});
           return;
         }
         if (result.error === 'ACCOUNT_DISABLED') {
-          res.status(403).json({error: 'تم إيقاف هذا الحساب مؤقتاً من قبل المدير.'});
+          res.status(423).json({error: 'تم إيقاف هذا الحساب مؤقتاً من قبل المدير.'});
           return;
         }
         if (result.error === 'SUBSCRIPTION_EXPIRED') {
-          res.status(403).json({error: 'انتهت مدة اشتراكك، يرجى التواصل مع المدير.'});
+          res.status(423).json({error: 'انتهت مدة اشتراكك، يرجى التواصل مع المدير.'});
           return;
         }
         res.status(400).json({error: 'البريد الإلكتروني غير صالح.'});
@@ -2343,7 +2411,7 @@ async function startServer() {
         return;
       }
       if (code === 'ACCOUNT_DISABLED') {
-        res.status(403).json({error: 'تم إيقاف هذا الحساب من قبل المدير.'});
+        res.status(423).json({error: 'تم إيقاف هذا الحساب من قبل المدير.'});
         return;
       }
       res.status(400).json({error: 'البريد/اسم المستخدم أو رمز الاسترداد غير صحيح.'});
@@ -2439,7 +2507,7 @@ async function startServer() {
   app.delete('/api/profile/me', requireAuth, async (req, res) => {
     const user = (req as AuthedRequest).authUser!;
     if (user.role === 'admin') {
-      res.status(403).json({error: 'لا يمكن لمدير المنصة حذف حسابه.'});
+      res.status(400).json({error: 'لا يمكن لمدير المنصة حذف حسابه.'});
       return;
     }
     const ok = await softDeleteUserAccount(user.id);
@@ -2455,7 +2523,7 @@ async function startServer() {
   app.post('/api/profile/deactivate', requireAuth, async (req, res) => {
     const user = (req as AuthedRequest).authUser!;
     if (user.role === 'admin') {
-      res.status(403).json({error: 'لا يمكن لمدير المنصة إلغاء تنشيط حسابه.'});
+      res.status(400).json({error: 'لا يمكن لمدير المنصة إلغاء تنشيط حسابه.'});
       return;
     }
     const updated = await updateUserAccount(user.id, {isActive: false});
@@ -2681,7 +2749,7 @@ async function startServer() {
         return;
       }
       if (targetUser.role === 'admin' && body.isActive === false) {
-        res.status(403).json({error: 'لا يمكن إلغاء تنشيط حساب المدير.'});
+        res.status(400).json({error: 'لا يمكن إلغاء تنشيط حساب المدير.'});
         return;
       }
       const updated = await updateUserAccount(targetId, {
@@ -2753,7 +2821,7 @@ async function startServer() {
     }
     const targetUser = await findUserById(targetId);
     if (targetUser?.role === 'admin') {
-      res.status(403).json({error: 'لا يمكن حذف حساب المدير.'});
+      res.status(400).json({error: 'لا يمكن حذف حساب المدير.'});
       return;
     }
     const deleted = await deleteUserAccount(targetId);
@@ -2795,6 +2863,84 @@ async function startServer() {
   app.get('/api/admin/vault/export', requireAuth, requireAdmin, async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     res.json({vault: await exportUsersVault()});
+  });
+
+  app.get('/api/admin/export-source-zip', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const authUser = (req as AuthedRequest).authUser!;
+      const {default: JSZip} = await import('jszip');
+      const zip = new JSZip();
+      const rootDir = process.cwd();
+
+      const excludedDirs = new Set([
+        'node_modules',
+        '.git',
+        '.aistudio',
+        'dist',
+        'dev-dist',
+        '.next',
+        '.cache',
+        'tmp',
+        '.tmp',
+        'coverage',
+      ]);
+
+      const shouldSkipFile = (relPath: string, name: string, size: number) => {
+        if (size > 20 * 1024 * 1024) return true;
+        const lower = name.toLowerCase();
+        if (lower.startsWith('.env') && lower !== '.env.example') return true;
+        if (
+          lower.endsWith('.db') ||
+          lower.endsWith('.sqlite') ||
+          lower.endsWith('.sqlite3') ||
+          lower.endsWith('.zip') ||
+          lower.endsWith('.log')
+        ) {
+          return true;
+        }
+        const normalized = relPath.replace(/\\/g, '/');
+        if (normalized.startsWith('public/assets/aistudio/')) return true;
+        return false;
+      };
+
+      const walkAndAdd = async (dirAbs: string, relPrefix: string) => {
+        const entries = await fs.readdir(dirAbs, {withFileTypes: true});
+        for (const entry of entries) {
+          const abs = path.join(dirAbs, entry.name);
+          const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) {
+            if (excludedDirs.has(entry.name)) continue;
+            if (rel.replace(/\\/g, '/') === 'public/assets/aistudio') continue;
+            await walkAndAdd(abs, rel);
+          } else if (entry.isFile()) {
+            const stat = await fs.stat(abs);
+            if (shouldSkipFile(rel, entry.name, stat.size)) continue;
+            const buf = await fs.readFile(abs);
+            zip.file(`eha-app/${rel.replace(/\\/g, '/')}`, buf);
+          }
+        }
+      };
+
+      await walkAndAdd(rootDir, '');
+      const zipBuffer = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: {level: 6},
+      });
+
+      await logUserActivity(authUser.id, 'admin_export_source', 'تنزيل كود البرنامج الكامل ZIP');
+      const dateStr = new Date().toISOString().slice(0, 10);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="eha-source-code-${dateStr}.zip"`
+      );
+      res.send(zipBuffer);
+    } catch (err) {
+      console.error('Source zip export error:', err);
+      res.status(500).json({error: 'تعذر ضغط كود البرنامج في ملف مضغوط حالياً.'});
+    }
   });
 
   app.post('/api/admin/vault/import', requireAuth, requireAdmin, async (req, res) => {
@@ -3035,7 +3181,7 @@ async function startServer() {
       return;
     }
     if (authUser.role !== 'admin' && item.uploadedByEmail !== authUser.email) {
-      res.status(403).json({error: 'لا تملك صلاحية حذف هذا الملف.'});
+      res.status(401).json({error: 'لا تملك صلاحية حذف هذا الملف.'});
       return;
     }
     await deleteEhaDItem(item.id);
@@ -3128,7 +3274,7 @@ async function startServer() {
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر استخراج الكتابة من الصورة، حاول بصورة أوضح.') as Error & {status?: number};
-      err.status = 502;
+      err.status = 500;
       throw err;
     }
 
@@ -3167,7 +3313,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -3299,7 +3445,7 @@ async function startServer() {
             });
             clearModelCooldown(secondTts);
             return r;
-          }, 1);
+          }, 3);
         }
       });
 
@@ -3308,7 +3454,7 @@ async function startServer() {
       const mimeType = part?.inlineData?.mimeType || 'audio/wav';
 
       if (!base64Audio) {
-        res.status(502).json({
+        res.status(500).json({
           error: 'لم يرد ملف صوتي من النموذج. جرّب تقصير النص قليلاً أو المحاولة مرة أخرى.',
         });
         return;
@@ -3385,7 +3531,7 @@ async function startServer() {
 
       const rewritten = (response.text ?? '').trim();
       if (!rewritten) {
-        res.status(502).json({error: 'تعذر صياغة النص، حاول مرة أخرى.'});
+        res.status(500).json({error: 'تعذر صياغة النص، حاول مرة أخرى.'});
         return;
       }
 
@@ -3399,6 +3545,39 @@ async function startServer() {
   app.post('/api/rewrite-dialect', requireAuth, handleRewriteDialect);
   app.post('/api/rewrite-egyptian', requireAuth, handleRewriteDialect);
 
+  const translateArabicQueryToPubMedKeywords = async (
+    arabicQuery: string
+  ): Promise<string> => {
+    const clean = arabicQuery.trim();
+    if (!clean || !containsArabicText(clean)) return clean;
+    try {
+      const ai = createAiClient();
+      const fastCall = runWithGeminiSlot(() =>
+        ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents: `Convert this medical/scientific search query into 2-5 concise English PubMed search keywords (MeSH/clinical terms only, NO punctuation, NO quotes, NO explanation):\n\n${clean}`,
+          config: {
+            systemInstruction:
+              'Output strictly 2 to 5 English medical search keywords separated by spaces.',
+            thinkingConfig: {thinkingLevel: ThinkingLevel.MINIMAL},
+            maxOutputTokens: 60,
+          },
+        })
+      );
+      const resp = await Promise.race([
+        fastCall,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+      ]);
+      const text = (resp?.text ?? '')
+        .replace(/[^\w\s-]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return text || 'clinical medicine guideline';
+    } catch {
+      return 'clinical medicine guideline';
+    }
+  };
+
   const runMedicalSummary = async (
     body: {
       topic?: unknown;
@@ -3406,6 +3585,8 @@ async function startServer() {
       dialect?: unknown;
       language?: unknown;
       images?: unknown;
+      includePubMed?: unknown;
+      pubmedArticles?: unknown;
     },
     user?: PublicUser
   ) => {
@@ -3568,7 +3749,42 @@ async function startServer() {
       ],
     };
 
-    const promptText = `أنشئ ملخصاً طبياً سريرياً احترافياً بمستوى أحدث طبعات الكتب المرجعية وشرائح فيديو تعليمي.\n${depthInstruction}\n${summaryLangRule}\n${requiredMedicalSectionsRule}\n\nالموضوع أو النص المستخرج:\n${(workingTopic || 'حلّل الصورة الطبية المرفقة واستخرج ملخصاً سريرياً وتعليمياً كاملاً بجميع المحاور الطبية العشرة.').slice(0, 46000)}`;
+    const wantPubMed = Boolean(body.includePubMed);
+    const providedArticles = Array.isArray(body.pubmedArticles)
+      ? (body.pubmedArticles as ResearchArticle[]).filter(
+          (a) => a && typeof a.title === 'string' && typeof a.abstract === 'string'
+        )
+      : [];
+
+    let attachedArticles: ResearchArticle[] = providedArticles.slice(0, 8);
+    if (wantPubMed && attachedArticles.length === 0 && topic) {
+      try {
+        const searchRes = await searchScientificLiterature({
+          query: topic.slice(0, 140),
+          source: 'all',
+          sort: 'date',
+          limit: 6,
+          translateArabicQuery: translateArabicQueryToPubMedKeywords,
+        });
+        attachedArticles = searchRes.articles.slice(0, 6);
+      } catch {
+        // Non-fatal: proceed with textbook synthesis if PubMed is momentarily unreachable
+      }
+    }
+
+    const pubmedContextBlock =
+      attachedArticles.length > 0
+        ? [
+            '\n\n=== LATEST PEER-REVIEWED PUBMED & JOURNAL EVIDENCE (MUST INTEGRATE & CITE [PMID / Journal / Year]) ===',
+            ...attachedArticles.map((art, idx) => {
+              const citeTag = art.pmid ? `PMID: ${art.pmid}` : art.doi ? `DOI: ${art.doi}` : 'Peer-Reviewed';
+              return `[Study ${idx + 1}] (${citeTag} · ${art.journal} · ${art.pubYear || art.pubDate})\nTitle: ${art.title}\nAuthors: ${art.authors}\nAbstract: ${art.abstract.slice(0, 1400)}`;
+            }),
+            'IMPORTANT PUBMED RULE: Integrate findings from these peer-reviewed studies throughout the clinical summary (especially Investigations, Treatment, Prognosis, and Clinical Pearls), cite exact [PMID: ...] numbers inline, and include a final section titled "أحدث الأبحاث والمراجع العلمية (PubMed)" (or "Latest PubMed Evidence & References" in EN) listing each study takeaway and PMID/DOI.',
+          ].join('\n\n')
+        : '';
+
+    const promptText = `أنشئ ملخصاً طبياً سريرياً احترافياً بمستوى أحدث طبعات الكتب المرجعية وشرائح فيديو تعليمي.\n${depthInstruction}\n${summaryLangRule}\n${requiredMedicalSectionsRule}\n\nالموضوع أو النص المستخرج:\n${(workingTopic || 'حلّل الصورة الطبية المرفقة واستخرج ملخصاً سريرياً وتعليمياً كاملاً بجميع المحاور الطبية العشرة.').slice(0, 42000)}${pubmedContextBlock}`;
 
     const contentsPayload =
       rawImages.length > 0
@@ -3595,12 +3811,13 @@ async function startServer() {
       responseMimeType: 'application/json',
       responseSchema: summarySchema,
       maxOutputTokens: 8192,
+      retryOptions: {backgroundWaitOn429: true},
     });
 
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر توليد الملخص، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 502;
+      err.status = 500;
       throw err;
     }
 
@@ -3626,16 +3843,253 @@ async function startServer() {
           dialect?: unknown;
           language?: unknown;
           images?: unknown;
+          includePubMed?: unknown;
+          pubmedArticles?: unknown;
         },
         (req as AuthedRequest).authUser
       );
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
+      const mapped = mapGeminiError(error);
+      res.status(mapped.status).json({error: mapped.message});
+    }
+  });
+
+  // --- PubMed & Peer-Reviewed Scientific Research Routes ---
+  app.get('/api/research/search', requireAuth, async (req, res) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const sourceRaw = typeof req.query.source === 'string' ? req.query.source.trim() : 'all';
+      const source = (
+        sourceRaw in RESEARCH_SOURCE_LABELS ? sourceRaw : 'all'
+      ) as ResearchSourceId;
+      const sort = req.query.sort === 'citations' ? 'citations' : 'date';
+      const limit = Math.min(20, Math.max(4, Number(req.query.limit) || 12));
+
+      const data = await searchScientificLiterature({
+        query: q,
+        source,
+        sort,
+        limit,
+        translateArabicQuery: translateArabicQueryToPubMedKeywords,
+      });
+
+      const user = (req as AuthedRequest).authUser;
+      if (user && q) {
+        logUserActivity(user.id, 'research', 'أحدث الأبحاث (PubMed)', q.slice(0, 60));
+      }
+
+      res.json({
+        ...data,
+        sourceLabel: RESEARCH_SOURCE_LABELS[source],
+      });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? `تعذر الاتصال بقاعدة PubMed الآن: ${error.message}`
+            : 'تعذر جلب الأبحاث العلمية حالياً.',
+      });
+    }
+  });
+
+  const researchTranslationCache = new Map<
+    string,
+    {expiresAt: number; data: Record<string, string>}
+  >();
+
+  app.post('/api/research/translate-batch', requireAuth, async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        articles?: Array<{id?: unknown; title?: unknown; abstract?: unknown}>;
+      };
+      const items = Array.isArray(body.articles)
+        ? body.articles
+            .filter(
+              (a) =>
+                a &&
+                typeof a.id === 'string' &&
+                typeof a.title === 'string' &&
+                typeof a.abstract === 'string'
+            )
+            .slice(0, 10)
+        : [];
+      if (items.length === 0) {
+        res.status(400).json({error: 'لا توجد أبحاث صالحة للترجمة.'});
+        return;
+      }
+
+      const cachedResults: Array<Record<string, string>> = [];
+      const toTranslate: typeof items = [];
+      const now = Date.now();
+      for (const item of items) {
+        const key = String(item.id);
+        const hit = researchTranslationCache.get(key);
+        if (hit && hit.expiresAt > now) {
+          cachedResults.push(hit.data);
+        } else {
+          toTranslate.push(item);
+        }
+      }
+
+      if (toTranslate.length === 0) {
+        res.json({translations: cachedResults});
+        return;
+      }
+
+      const ai = createAiClient();
+      const translationSchema = {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: {type: Type.STRING},
+            titleAr: {type: Type.STRING},
+            abstractAr: {type: Type.STRING},
+            keyTakeawayAr: {type: Type.STRING},
+            titleMixed: {type: Type.STRING},
+            abstractMixed: {type: Type.STRING},
+            keyTakeawayMixed: {type: Type.STRING},
+          },
+          required: [
+            'id',
+            'titleAr',
+            'abstractAr',
+            'keyTakeawayAr',
+            'titleMixed',
+            'abstractMixed',
+            'keyTakeawayMixed',
+          ],
+        },
+      };
+
+      const freshTranslations: Array<Record<string, string>> = [];
+      // Translate in compact chunks of 3 sequentially to keep token count small and prevent burst limits
+      for (let i = 0; i < toTranslate.length; i += 3) {
+        if (i > 0) {
+          await new Promise((r) => setTimeout(r, 450));
+        }
+        const chunk = toTranslate.slice(i, i + 3).map((a) => ({
+          id: String(a.id),
+          title: String(a.title).slice(0, 360),
+          abstract: String(a.abstract).slice(0, 1600),
+        }));
+
+        const resp = await generateTextWithFallback(ai, {
+          contents: `Translate and clinically distill each research article below into TWO formats while preserving the exact "id" for each item:
+1) Pure Arabic ("titleAr", "abstractAr", "keyTakeawayAr"): Clear, accurate, fluent academic Arabic translation of the title, full abstract, and a 1-sentence clinical takeaway.
+2) Mixed Bilingual ("titleMixed", "abstractMixed", "keyTakeawayMixed"): Clear Arabic explanation that naturally keeps essential English medical/pharmacological terms, biomarkers, study names, and exact statistics/p-values/HR/CI in English inside the Arabic text.
+
+Articles JSON:
+${JSON.stringify(chunk)}`,
+          systemInstruction:
+            'You are an academic medical translator and clinical research editor. Preserve exact numbers, p-values, confidence intervals, drug names, and clinical accuracy. Return strictly valid JSON matching the schema.',
+          responseMimeType: 'application/json',
+          responseSchema: translationSchema,
+          maxOutputTokens: 4096,
+          retryOptions: {backgroundWaitOn429: true},
+        });
+
+        const rawText = (resp.text ?? '').trim();
+        if (rawText) {
+          const parsedChunk = safeParseModelJson<Array<Record<string, string>>>(rawText);
+          if (Array.isArray(parsedChunk)) {
+            for (const entry of parsedChunk) {
+              if (entry && entry.id) {
+                researchTranslationCache.set(String(entry.id), {
+                  expiresAt: Date.now() + 12 * 60 * 60 * 1000,
+                  data: entry,
+                });
+                freshTranslations.push(entry);
+              }
+            }
+          }
+        }
+      }
+
+      res.json({translations: [...cachedResults, ...freshTranslations]});
+    } catch (error) {
+      const mapped = mapGeminiError(error);
+      res.status(mapped.status).json({error: mapped.message});
+    }
+  });
+
+  app.post('/api/research/summarize-evidence', requireAuth, async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        topic?: unknown;
+        articles?: ResearchArticle[];
+        source?: ResearchSourceId;
+        language?: unknown;
+        depth?: unknown;
+      };
+      const topicRaw = typeof body.topic === 'string' ? body.topic.trim() : '';
+      let selectedArticles = Array.isArray(body.articles)
+        ? body.articles.filter((a) => a && a.title && a.abstract).slice(0, 8)
+        : [];
+
+      if (selectedArticles.length === 0) {
+        const searchRes = await searchScientificLiterature({
+          query: topicRaw || 'latest clinical practice guideline update',
+          source: body.source || 'all',
+          sort: 'date',
+          limit: 6,
+          translateArabicQuery: translateArabicQueryToPubMedKeywords,
+        });
+        selectedArticles = searchRes.articles.slice(0, 6);
+      }
+
+      if (selectedArticles.length === 0) {
+        res.status(404).json({
+          error: 'لم يُعثر على أبحاث PubMed مطابقة لهذا الموضوع، جرّب مصطلحاً طبياً آخر.',
+        });
+        return;
+      }
+
+      const synthesizedTopic =
+        topicRaw ||
+        selectedArticles
+          .slice(0, 3)
+          .map((a) => a.title)
+          .join(' / ');
+
+      const result = await runMedicalSummary(
+        {
+          topic: `Evidence-Based Research Synthesis on: ${synthesizedTopic}`,
+          depth: body.depth === 'detailed' ? 'detailed' : 'concise',
+          dialect: 'iraqi',
+          language:
+            body.language === 'en'
+              ? 'en'
+              : body.language === 'ar'
+              ? 'ar'
+              : 'bilingual',
+          includePubMed: true,
+          pubmedArticles: selectedArticles,
+        },
+        (req as AuthedRequest).authUser
+      );
+
+      res.json({
+        ...result,
+        references: selectedArticles.map((a) => ({
+          id: a.id,
+          pmid: a.pmid,
+          doi: a.doi,
+          title: a.title,
+          journal: a.journal,
+          pubDate: a.pubDate || a.pubYear,
+          pubmedUrl: a.pubmedUrl,
+          doiUrl: a.doiUrl,
+          pmcUrl: a.pmcUrl,
+        })),
+      });
+    } catch (error) {
       const mapped = mapGeminiError(error);
       res.status(mapped.status).json({error: mapped.message});
     }
@@ -3877,7 +4331,7 @@ async function startServer() {
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر تلخيص الملزمة، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 502;
+      err.status = 500;
       throw err;
     }
 
@@ -3913,7 +4367,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -4197,18 +4651,19 @@ async function startServer() {
     if (!isModelInCooldown(TRANSCRIBE_MODEL)) {
       try {
         const resp = await withTransientRetry(
-          async () => {
-            const r = await ai.models.generateContent({
-              model: TRANSCRIBE_MODEL,
-              contents: partsPayload,
-              config: {
-                maxOutputTokens: 32768,
-              },
-            });
-            clearModelCooldown(TRANSCRIBE_MODEL);
-            return r;
-          },
-          retryOptions?.backgroundWaitOn429 ? 1 : 0,
+          async () =>
+            await runWithGeminiSlot(async () => {
+              const r = await ai.models.generateContent({
+                model: TRANSCRIBE_MODEL,
+                contents: partsPayload,
+                config: {
+                  maxOutputTokens: 32768,
+                },
+              });
+              clearModelCooldown(TRANSCRIBE_MODEL);
+              return r;
+            }),
+          retryOptions?.backgroundWaitOn429 ? 4 : 1,
           retryOptions
         );
         const raw = (resp.text ?? '').trim();
@@ -5061,7 +5516,7 @@ async function startServer() {
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر تحليل النص المفرّغ، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 502;
+      err.status = 500;
       throw err;
     }
 
@@ -5100,7 +5555,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -5214,7 +5669,7 @@ async function startServer() {
     const rawJson = (response.text ?? '').trim();
     if (!rawJson) {
       const err = new Error('تعذر توليد التصميم، جرّب توضيح الوصف قليلاً.') as Error & {status?: number};
-      err.status = 502;
+      err.status = 500;
       throw err;
     }
 
@@ -5228,7 +5683,7 @@ async function startServer() {
     const svgEnd = svgMarkup.lastIndexOf('</svg>');
     if (svgStart === -1 || svgEnd === -1) {
       const err = new Error('تعذر إخراج الرسم بشكل سليم، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 502;
+      err.status = 500;
       throw err;
     }
     svgMarkup = svgMarkup
@@ -5261,7 +5716,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -5405,12 +5860,13 @@ async function startServer() {
         responseMimeType: 'application/json',
         responseSchema: flashcardsSchema,
         maxOutputTokens: 8192,
+        retryOptions: {backgroundWaitOn429: true},
       });
 
       const jsonText = (response.text ?? '').trim();
       if (!jsonText) {
         const err = new Error('تعذر توليد البطاقات، حاول مرة أخرى.') as Error & {status?: number};
-        err.status = 502;
+        err.status = 500;
         throw err;
       }
       const parsed = safeParseModelJson<{
@@ -5466,6 +5922,7 @@ async function startServer() {
             responseMimeType: 'application/json',
             responseSchema: flashcardsSchema,
             maxOutputTokens: 6144,
+            retryOptions: {backgroundWaitOn429: true},
           });
           const parsed = safeParseModelJson<{
             deckTitle?: string;
@@ -5524,7 +5981,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -5979,7 +6436,7 @@ async function startServer() {
 
       const jsonText = (response.text ?? '').trim();
       if (!jsonText) {
-        res.status(502).json({error: 'تعذر إعداد الشرح، حاول مرة أخرى.'});
+        res.status(500).json({error: 'تعذر إعداد الشرح، حاول مرة أخرى.'});
         return;
       }
 
@@ -6108,7 +6565,7 @@ async function startServer() {
 
       const jsonText = (response.text ?? '').trim();
       if (!jsonText) {
-        res.status(502).json({error: 'تعذر تجهيز نموذج الهستري لهذا المرض، حاول مجدداً.'});
+        res.status(500).json({error: 'تعذر تجهيز نموذج الهستري لهذا المرض، حاول مجدداً.'});
         return;
       }
 
@@ -6161,7 +6618,7 @@ async function startServer() {
       const s = svgMarkup.indexOf('<svg');
       const e = svgMarkup.lastIndexOf('</svg>');
       if (s === -1 || e === -1) {
-        res.status(502).json({error: 'تعذر توليد الرسم التوضيحي، حاول مجدداً.'});
+        res.status(500).json({error: 'تعذر توليد الرسم التوضيحي، حاول مجدداً.'});
         return;
       }
       svgMarkup = svgMarkup
@@ -6339,7 +6796,7 @@ async function startServer() {
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر توليد مشاهد الكارتون، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 502;
+      err.status = 500;
       throw err;
     }
 
@@ -6426,7 +6883,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -6539,12 +6996,13 @@ async function startServer() {
       responseSchema: summarySchema,
       maxOutputTokens: 12288,
       fastMode: true,
+      retryOptions: {backgroundWaitOn429: true},
     });
 
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر توليد تفاصيل الشرائح، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 502;
+      err.status = 500;
       throw err;
     }
 
@@ -6575,7 +7033,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -7068,7 +7526,7 @@ async function startServer() {
 
       const {response: upstream, finalUrl} = await safeExternalFetch(parsed.toString());
       if (!upstream.ok) {
-        res.status(502).json({
+        res.status(500).json({
           error: `تعذر الوصول إلى الرابط المطلوب (HTTP ${upstream.status}). تأكد من أن الرابط عام وصالح.`,
         });
         return;
@@ -7289,7 +7747,7 @@ async function startServer() {
         res.status(400).json({error: 'الرابط غير صالح أو غير مسموح بالاتصال به.'});
         return;
       }
-      res.status(502).json({
+      res.status(500).json({
         error: 'تعذر استخراج الملف من الرابط حالياً. تأكد من أن الرابط عام وغير محمي بتسجيل دخول.',
       });
     }
@@ -7332,7 +7790,7 @@ async function startServer() {
     } catch (err) {
       console.error('YouTube stream error:', err);
       if (!res.headersSent) {
-        res.status(502).json({
+        res.status(500).json({
           error:
             err instanceof Error && err.message
               ? err.message
@@ -7416,7 +7874,7 @@ async function startServer() {
       } catch (hlsErr) {
         console.error('HLS proxy mux error:', hlsErr);
         if (!res.headersSent) {
-          res.status(502).json({error: 'تعذر تحويل البث إلى ملف MP4 للتنزيل حالياً.'});
+          res.status(500).json({error: 'تعذر تحويل البث إلى ملف MP4 للتنزيل حالياً.'});
         } else {
           res.end();
         }
@@ -7486,7 +7944,7 @@ async function startServer() {
             await fs.rm(tmpDir, {recursive: true, force: true}).catch(() => {});
           }
         }
-        res.status(502).json({error: 'تعذر تنزيل الملف من المصدر.'});
+        res.status(500).json({error: 'تعذر تنزيل الملف من المصدر.'});
         return;
       }
       const disp = sanitizeDownloadFilename(entry.title, 'EHA-Media', entry.ext);
@@ -7508,7 +7966,7 @@ async function startServer() {
       res.end();
     } catch {
       if (!res.headersSent) {
-        res.status(502).json({error: 'انقطع الاتصال أثناء تنزيل الوسائط.'});
+        res.status(500).json({error: 'انقطع الاتصال أثناء تنزيل الوسائط.'});
       } else {
         res.end();
       }
@@ -7534,12 +7992,12 @@ async function startServer() {
         `https://api.alquran.cloud/v1/surah/${num}/editions/quran-uthmani,ar.muyassar`
       );
       if (!upstream.ok) {
-        res.status(502).json({error: 'تعذر جلب السورة من مصدر المصحف حالياً.'});
+        res.status(500).json({error: 'تعذر جلب السورة من مصدر المصحف حالياً.'});
         return;
       }
       const json = (await upstream.json()) as {data?: unknown[]};
       if (!Array.isArray(json.data) || json.data.length === 0) {
-        res.status(502).json({error: 'بيانات السورة غير مكتملة.'});
+        res.status(500).json({error: 'بيانات السورة غير مكتملة.'});
         return;
       }
       const payload = {editions: json.data};
@@ -7550,7 +8008,7 @@ async function startServer() {
       quranApiCache.set(cacheKey, payload);
       res.json(payload);
     } catch {
-      res.status(502).json({error: 'تعذر الاتصال بخدمة المصحف الشريف.'});
+      res.status(500).json({error: 'تعذر الاتصال بخدمة المصحف الشريف.'});
     }
   });
 
@@ -7572,7 +8030,7 @@ async function startServer() {
         fetch(`https://api.alquran.cloud/v1/page/${page}/ar.muyassar`),
       ]);
       if (!uthmaniRes.ok) {
-        res.status(502).json({error: 'تعذر جلب صفحة المصحف حالياً.'});
+        res.status(500).json({error: 'تعذر جلب صفحة المصحف حالياً.'});
         return;
       }
       const uthJson = (await uthmaniRes.json()) as {
@@ -7597,7 +8055,7 @@ async function startServer() {
 
       const ayahs = Array.isArray(uthJson.data?.ayahs) ? uthJson.data!.ayahs : [];
       if (ayahs.length === 0) {
-        res.status(502).json({error: 'بيانات الصفحة غير مكتملة.'});
+        res.status(500).json({error: 'بيانات الصفحة غير مكتملة.'});
         return;
       }
       const tafsirMap: Record<number, string> = {};
@@ -7619,7 +8077,7 @@ async function startServer() {
       quranApiCache.set(cacheKey, payload);
       res.json(payload);
     } catch {
-      res.status(502).json({error: 'تعذر الاتصال بخدمة المصحف الشريف.'});
+      res.status(500).json({error: 'تعذر الاتصال بخدمة المصحف الشريف.'});
     }
   });
 
@@ -7681,7 +8139,7 @@ async function startServer() {
       quranApiCache.set(cacheKey, payload);
       res.json(payload);
     } catch {
-      res.status(502).json({error: 'تعذر البحث في المصحف الشريف حالياً.'});
+      res.status(500).json({error: 'تعذر البحث في المصحف الشريف حالياً.'});
     }
   });
 
@@ -9352,7 +9810,7 @@ async function startServer() {
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر إتمام التدقيق الإملائي، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 502;
+      err.status = 500;
       throw err;
     }
 
@@ -9393,7 +9851,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -9411,7 +9869,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 502) {
+      if (errObj?.status === 400 || errObj?.status === 500) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -9475,9 +9933,9 @@ async function startServer() {
         } else if (rawKey === 'transcribe_analyze') {
           output = await runAnalyzeTranscript(payload as never, user, {
             backgroundWaitOn429: true,
-            onWait: (waitSec: number) => {
+            onWait: () => {
               void updateBackgroundJob(job.id, user.id, {
-                progressLabel: `جاري التحليل · تم استيفاء الحد المؤقت للطلبات؛ انتظار تلقائي ${waitSec} ثانية ثم المتابعة...`,
+                progressLabel: 'جاري التحليل وإتمام المعالجة بدقة...',
               }).catch(() => {});
             },
           });
@@ -9553,9 +10011,9 @@ async function startServer() {
     void runQueuedMediaJob(async () => {
       const makeWaitNotifier = (baseLabel: string): TransientRetryOptions => ({
         backgroundWaitOn429: true,
-        onWait: (waitSec: number) => {
+        onWait: () => {
           void updateBackgroundJob(job.id, user.id, {
-            progressLabel: `${baseLabel} · تم استيفاء الحد المؤقت للطلبات؛ انتظار تلقائي ${waitSec} ثانية ثم المتابعة...`,
+            progressLabel: `${baseLabel} · جاري متابعة المعالجة...`,
           }).catch(() => {});
         },
       });
@@ -9754,9 +10212,9 @@ async function startServer() {
     void runQueuedMediaJob(async () => {
       const makeWaitNotifier = (baseLabel: string): TransientRetryOptions => ({
         backgroundWaitOn429: true,
-        onWait: (waitSec: number) => {
+        onWait: () => {
           void updateBackgroundJob(job.id, user.id, {
-            progressLabel: `${baseLabel} · تم استيفاء الحد المؤقت للطلبات؛ انتظار تلقائي ${waitSec} ثانية ثم المتابعة...`,
+            progressLabel: `${baseLabel} · جاري متابعة المعالجة...`,
           }).catch(() => {});
         },
       });
@@ -10492,15 +10950,9 @@ async function startServer() {
       await logUserActivity(user.id, 'delete_shared_lecture', `حذف محاضرة مشتركة ID: ${lectureId}`);
       res.json({ok: true});
     } catch (err) {
-      res.status(403).json({error: err instanceof Error ? err.message : 'غير مسموح.'});
+      res.status(401).json({error: err instanceof Error ? err.message : 'غير مسموح.'});
     }
   });
-
-  const httpServer = http.createServer(app);
-  httpServer.maxConnections = 2000;
-  httpServer.requestTimeout = 0;
-  httpServer.headersTimeout = 120000;
-  httpServer.keepAliveTimeout = 65000;
 
   // Real-time WebSocket Server for Unlimited Group Meetings (WebRTC Signaling + Chat + Whiteboard Sync)
   interface MeetingPeerClient {
@@ -10705,19 +11157,7 @@ async function startServer() {
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
-    const viteReadyPromise = import('vite').then(({createServer: createViteServer}) =>
-      createViteServer({
-        server: {
-          middlewareMode: true,
-          ws: {server: httpServer},
-        },
-        appType: 'spa',
-      })
-    );
-    viteReadyPromise.catch((err) => {
-      console.error('Failed to start Vite middleware:', err);
-    });
+  if (viteReadyPromise) {
     app.use((req, res, next) => {
       void viteReadyPromise
         .then((vite) => {
@@ -10726,7 +11166,6 @@ async function startServer() {
         .catch(next);
     });
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(
       express.static(distDir, {
         setHeaders(res, filePath) {

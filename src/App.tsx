@@ -28,6 +28,7 @@ import {
   FileUp,
   Film,
   FolderOpen,
+  Globe2,
   Heart,
   HeartPulse,
   ImagePlus,
@@ -169,6 +170,9 @@ const EducationalVideoSection = lazyWithRetry(() =>
 const PptStudioSection = lazyWithRetry(() =>
   import('./components/PptStudioSection').then((m) => ({default: m.PptStudioSection}))
 );
+const LatestResearchSection = lazyWithRetry(() =>
+  import('./components/LatestResearchSection').then((m) => ({default: m.LatestResearchSection}))
+);
 const ImageGeneratorSection = lazyWithRetry(() =>
   import('./components/ImageGeneratorSection').then((m) => ({default: m.ImageGeneratorSection}))
 );
@@ -295,6 +299,8 @@ const VALID_SECTION_IDS = new Set<SectionId>([
   'shared-lectures',
   'file-compressor',
   'video-to-slides',
+  'ppt-studio',
+  'research',
   'users',
 ]);
 
@@ -834,6 +840,14 @@ export default function App() {
     title?: string;
     nonce: number;
   } | null>(null);
+  const [researchExternalQuery, setResearchExternalQuery] = useState<{
+    text: string;
+    token: number;
+  } | null>(null);
+  const [medicalPubMedSeed, setMedicalPubMedSeed] = useState<{
+    topic: string;
+    token: number;
+  } | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1132,6 +1146,8 @@ export default function App() {
       handout: 'قسم تلخيص الملازم',
       transcribe: 'قسم تفريغ المحاضرات',
       medical: 'قسم الملخصات الطبية',
+      research: 'مركز الأبحاث العلمية (PubMed)',
+      'ppt-studio': 'مولد العروض التقديمية PPT',
       video: 'قسم الفيديو التعليمي',
       cartoon: 'قسم أفلام الكارتون التعليمية',
       images: 'قسم توليد الصور',
@@ -1411,8 +1427,14 @@ export default function App() {
     {
       id: 'medical',
       title: 'الملخصات الطبية',
-      desc: 'تلخيص سريري شامل بـ ١٠ أقسام علمية متكاملة مع PDF / Word / PPT',
+      desc: 'تلخيص سريري شامل بـ ١٠ أقسام علمية متكاملة مع الربط بأبحاث PubMed وتصدير PDF / Word / PPT',
       icon: Stethoscope,
+    },
+    {
+      id: 'research',
+      title: 'أحدث الأبحاث (PubMed)',
+      desc: 'تصفّح أحدث أبحاث NEJM و Lancet و JAMA و Cochrane بالعربية أو الإنجليزية أو مكس وتلخيصها فوراً',
+      icon: Globe2,
     },
     {
       id: 'video',
@@ -1543,6 +1565,14 @@ export default function App() {
         initialQuery={homeSearchDraft}
         onClose={() => setIsSearchOpen(false)}
         onNavigate={handleSearchNavigate}
+        onSearchPubMed={(q) => {
+          setResearchExternalQuery({text: q, token: Date.now()});
+          navigateToSection('research');
+        }}
+        onSummarizePubMed={(q) => {
+          setMedicalPubMedSeed({topic: q, token: Date.now()});
+          navigateToSection('medical');
+        }}
         onTrackSearch={(q) => {
           const clean = q.trim();
           if (!clean) return;
@@ -2072,6 +2102,30 @@ export default function App() {
             {(visitedSections.has('transcribe') || activeSection === 'transcribe') && (
               <div className={activeSection === 'transcribe' ? 'block' : 'hidden'}>
                 <LectureTranscriberSection onSendToVideo={handleSendToVideoSection} />
+              </div>
+            )}
+
+            {(visitedSections.has('medical') || activeSection === 'medical') && (
+              <div className={activeSection === 'medical' ? 'block' : 'hidden'}>
+                <MedicalSummarySection
+                  onSendToVideo={handleSendToVideoSection}
+                  externalPubMedSeed={medicalPubMedSeed}
+                  onOpenResearch={(topic) => {
+                    if (topic) {
+                      setResearchExternalQuery({text: topic, token: Date.now()});
+                    }
+                    navigateToSection('research');
+                  }}
+                />
+              </div>
+            )}
+
+            {(visitedSections.has('research') || activeSection === 'research') && (
+              <div className={activeSection === 'research' ? 'block' : 'hidden'}>
+                <LatestResearchSection
+                  externalQuery={researchExternalQuery}
+                  onSendToVideo={handleSendToVideoSection}
+                />
               </div>
             )}
 
