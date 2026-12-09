@@ -51,6 +51,7 @@ import {
   getStudyScheduleImage,
   getUserProfileStats,
   hasAdminConfigured,
+  isAuthSecretConfigured,
   importGoogleSignupRequests,
   importUsersVault,
   isUserSubscriptionValid,
@@ -103,16 +104,54 @@ import {
 } from './server/pubmedService.ts';
 
 const rawExecFileAsync = promisify(execFile);
-const execFileAsync = (
+/** Long-media limits. Overridable by env; defaults are very generous so big files just work. */
+const LONG_MEDIA_TIMEOUT_MS = Math.max(5, Number(process.env.EHA_MEDIA_TIMEOUT_MIN) || 180) * 60_000;
+const MAX_REMOTE_MEDIA_BYTES = Math.max(100, Number(process.env.EHA_MAX_REMOTE_MEDIA_MB) || 8192) * 1024 * 1024;
+const MAX_VIDEO_SLIDES = Math.max(20, Number(process.env.EHA_MAX_VIDEO_SLIDES) || 400);
+/** Low temperature + fixed seed: the same input should give (almost) the same output each time. */
+const AI_TEMPERATURE = (() => {
+  const v = Number(process.env.EHA_AI_TEMPERATURE);
+  return Number.isFinite(v) && v >= 0 && v <= 2 ? v : 0.2;
+})();
+const AI_SEED = Number.isFinite(Number(process.env.EHA_AI_SEED)) ? Number(process.env.EHA_AI_SEED) : 1234;
+const YTDLP_PATH = path.resolve(process.cwd(), 'bin', 'yt-dlp');
+const execFileAsync = async (
   file: string,
   args: readonly string[],
   options?: {timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv}
-): Promise<{stdout: string; stderr: string}> =>
-  rawExecFileAsync(file, args as string[], {
-    encoding: 'utf8',
+): Promise<{stdout: string; stderr: string}> => {
+  const opts = {
+    encoding: 'utf8' as const,
     maxBuffer: 25 * 1024 * 1024,
     ...(options || {}),
-  });
+  };
+  // bin/yt-dlp is a python zipapp. Git/zip/export steps often drop its executable bit, which made
+  // every direct call fail with EACCES (and the downloader silently fell back to weaker methods).
+  // Running it through python3 works regardless of file permissions.
+  if (file === YTDLP_PATH) {
+    try {
+      return await rawExecFileAsync(process.env.YTDLP_PYTHON || 'python3', [file, ...(args as string[])], opts);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' && code !== 'EACCES') throw err;
+      // python3 itself is missing: try the file directly as a last resort.
+    }
+  }
+  return rawExecFileAsync(file, args as string[], opts);
+};
+
+/** Makes bin/yt-dlp executable and tries to update it (YouTube changes often). Never throws. */
+async function prepareYtDlp(): Promise<void> {
+  try {
+    if (!fsSync.existsSync(YTDLP_PATH)) return;
+    await fs.chmod(YTDLP_PATH, 0o755).catch(() => {});
+    if ((process.env.EHA_YTDLP_AUTOUPDATE || 'on').toLowerCase() === 'off') return;
+    const out = await execFileAsync(YTDLP_PATH, ['-U'], {timeout: 90_000});
+    console.log('[yt-dlp] update check:', (out.stdout || out.stderr || '').trim().split('\n').pop());
+  } catch (err) {
+    console.warn('[yt-dlp] update skipped:', (err as Error)?.message?.slice(0, 160) || err);
+  }
+}
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_VOICES = new Set(['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']);
@@ -127,9 +166,12 @@ function getActiveBuildId(): string {
       if (val) return val;
     }
   } catch {
-    // fallback to boot timestamp
+    // no build id on disk
   }
-  return SERVER_BOOT_BUILD_ID;
+  // Without dist/.build-id we do NOT know the build. Returning a per-process boot timestamp made
+  // every container instance report a different "version" and pushed clients into reload loops.
+  // An empty id means "unknown": clients ignore it.
+  return process.env.NODE_ENV === 'production' ? '' : SERVER_BOOT_BUILD_ID;
 }
 
 type LanguageId = 'ar' | 'en' | 'fr' | 'es' | 'tr' | 'de';
@@ -478,7 +520,7 @@ async function fetchYouTubeCaptionsTranscript(
 async function downloadStreamUrlToFile(
   url: string,
   outPath: string,
-  maxBytes = 750 * 1024 * 1024
+  maxBytes = MAX_REMOTE_MEDIA_BYTES
 ): Promise<number> {
   const resp = await nodeHttpsFetch(url, {
     headers: {
@@ -492,7 +534,7 @@ async function downloadStreamUrlToFile(
   return writeWebStreamToFile(resp.body, outPath, maxBytes);
 }
 
-async function writeWebStreamToFile(stream: ReadableStream<Uint8Array>, outPath: string, maxBytes = 750 * 1024 * 1024): Promise<number> {
+async function writeWebStreamToFile(stream: ReadableStream<Uint8Array>, outPath: string, maxBytes = MAX_REMOTE_MEDIA_BYTES): Promise<number> {
   const fh = await fs.open(outPath, 'w');
   let total = 0;
   const reader = stream.getReader();
@@ -1427,6 +1469,98 @@ function normalizeAudioMimeType(rawMime: unknown): string {
   return 'audio/mpeg';
 }
 
+
+const PPT_MAX_SLIDES = 60;
+const PPT_BATCH_SIZE = 12;
+const PPT_ALLOWED_LAYOUTS = new Set([
+  'title', 'bullets', 'two_column', 'cards', 'process', 'stats', 'table', 'quote',
+]);
+
+const PPT_LAYOUT_RULES_EN = [
+  'LAYOUT RULES - set "layout" on every slide to ONE of: title, bullets, two_column, cards, process, stats, table, quote. Mix layouts so the deck looks designed, never the same layout 3 times in a row.',
+  '- "two_column": comparisons or pros/cons. Fill leftTitle, leftPoints (2-4), rightTitle, rightPoints (2-4).',
+  '- "cards": 3 or 4 parallel items (types, causes, features). Fill cards[] with a short title (max 4 words) and a text (max 16 words).',
+  '- "process": ordered steps, mechanisms, algorithms or timelines. Fill steps[] (3-5 items) with a short title and a text (max 14 words).',
+  '- "stats": only when the content truly contains 2-4 key numbers (values, percentages, cut-offs). Fill stats[] with value (short, e.g. "70%") and label. Never invent numbers.',
+  '- "table": structured data across categories. Fill tableHeaders (2-4) and tableRows (2-6 rows, short cells).',
+  '- "quote": one key definition, rule or principle (max 25 words) in "quote".',
+  '- "bullets": the default for explanations.',
+];
+
+const PPT_LAYOUT_RULES_AR = [
+  'قواعد التخطيط: حدّد "layout" لكل شريحة بواحدة من: title, bullets, two_column, cards, process, stats, table, quote. نوّع التخطيطات حتى يبدو العرض مصمماً، ولا تكرر التخطيط نفسه ٣ مرات متتالية.',
+  '- "two_column": للمقارنات أو الإيجابيات والسلبيات. املأ leftTitle و leftPoints (٢-٤) و rightTitle و rightPoints (٢-٤).',
+  '- "cards": ٣ أو ٤ عناصر متوازية (أنواع، أسباب، ميزات). املأ cards[] بعنوان قصير (حتى ٤ كلمات) ونص (حتى ١٦ كلمة).',
+  '- "process": خطوات مرتبة أو آلية أو خوارزمية أو تسلسل زمني. املأ steps[] (٣-٥ عناصر) بعنوان قصير ونص (حتى ١٤ كلمة).',
+  '- "stats": فقط إذا كان المحتوى يحتوي فعلاً ٢-٤ أرقام مهمة (قيم، نسب، حدود). املأ stats[] بقيمة قصيرة مثل "70%" ووصف. لا تخترع أرقاماً.',
+  '- "table": بيانات منظمة حسب فئات. املأ tableHeaders (٢-٤) و tableRows (٢-٦ صفوف بخلايا قصيرة).',
+  '- "quote": تعريف أو قاعدة أو مبدأ رئيسي واحد (حتى ٢٥ كلمة) في "quote".',
+  '- "bullets": الافتراضي للشرح.',
+];
+
+function normalizePptSlide(raw: Record<string, unknown>, index: number): Record<string, unknown> {
+  const str = (v: unknown, max = 240): string => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const strList = (v: unknown, maxItems: number, maxLen = 220): string[] =>
+    Array.isArray(v)
+      ? v.map((x) => str(x, maxLen)).filter(Boolean).slice(0, maxItems)
+      : [];
+  const pairs = (v: unknown, k1: string, k2: string, maxItems: number) =>
+    Array.isArray(v)
+      ? v
+          .map((x) => {
+            const o = (x || {}) as Record<string, unknown>;
+            return {[k1]: str(o[k1], 80), [k2]: str(o[k2], 200)};
+          })
+          .filter((o) => o[k1] && o[k2])
+          .slice(0, maxItems)
+      : [];
+
+  const requested = str(raw.layout, 20).toLowerCase();
+  let layout = PPT_ALLOWED_LAYOUTS.has(requested) ? requested : 'bullets';
+  if (index === 0) layout = 'title';
+
+  const out: Record<string, unknown> = {
+    title: str(raw.title, 140),
+    layout,
+    bullets: strList(raw.bullets, 6),
+    takeaway: str(raw.takeaway, 260),
+    narration: str(raw.narration, 900),
+  };
+  const leftPoints = strList(raw.leftPoints, 5);
+  const rightPoints = strList(raw.rightPoints, 5);
+  const cards = pairs(raw.cards, 'title', 'text', 4);
+  const steps = pairs(raw.steps, 'title', 'text', 5);
+  const stats = pairs(raw.stats, 'value', 'label', 4);
+  const tableHeaders = strList(raw.tableHeaders, 4, 60);
+  const tableRows = (Array.isArray(raw.tableRows) ? raw.tableRows : [])
+    .map((r) => strList(r, tableHeaders.length || 4, 90))
+    .filter((r) => r.length > 0)
+    .slice(0, 6);
+  const quote = str(raw.quote, 300);
+
+  // Keep a layout only when its data is really there, otherwise fall back to bullets.
+  if (layout === 'two_column' && (leftPoints.length < 1 || rightPoints.length < 1)) layout = 'bullets';
+  if (layout === 'cards' && cards.length < 2) layout = 'bullets';
+  if (layout === 'process' && steps.length < 2) layout = 'bullets';
+  if (layout === 'stats' && stats.length < 2) layout = 'bullets';
+  if (layout === 'table' && (tableHeaders.length < 2 || tableRows.length < 1)) layout = 'bullets';
+  if (layout === 'quote' && !quote) layout = 'bullets';
+  out.layout = layout;
+
+  if (layout === 'two_column') {
+    Object.assign(out, {
+      leftTitle: str(raw.leftTitle, 80), leftPoints,
+      rightTitle: str(raw.rightTitle, 80), rightPoints,
+    });
+  }
+  if (layout === 'cards') out.cards = cards;
+  if (layout === 'process') out.steps = steps;
+  if (layout === 'stats') out.stats = stats;
+  if (layout === 'table') Object.assign(out, {tableHeaders, tableRows});
+  if (layout === 'quote') out.quote = quote;
+  return out;
+}
+
 function createAiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -1473,7 +1607,22 @@ function parseRetryDelayMs(error: unknown): number | null {
 }
 
 const MODEL_COOLDOWN_MS = 45_000;
+const MODEL_UNAVAILABLE_COOLDOWN_MS = 30 * 60_000;
 const modelCooldownUntil = new Map<string, number>();
+
+// Model routing. Override from Settings > Secrets without touching the code:
+//   GEMINI_FAST_MODEL     quick/cheap model (default gemini-3.1-flash-lite)
+//   GEMINI_QUALITY_MODEL  stronger model used first for quality-sensitive tasks (default gemini-4-hydrogen)
+//   EHA_AI_QUALITY        "high" (default) or "fast" (always use the fast model first)
+const FAST_MODEL_ID = (process.env.GEMINI_FAST_MODEL || 'gemini-3.1-flash-lite').trim();
+const QUALITY_MODEL_ID = (process.env.GEMINI_QUALITY_MODEL || 'gemini-4-hydrogen').trim();
+const QUALITY_ROUTING_ENABLED = (process.env.EHA_AI_QUALITY || 'high').trim().toLowerCase() !== 'fast';
+
+function isFatalApiKeyError(error: unknown): boolean {
+  const errObj = error as {code?: string; message?: string};
+  const msg = String(errObj?.message || '');
+  return errObj?.code === 'MISSING_API_KEY' || /API_KEY_INVALID|API key not valid|API key expired/i.test(msg);
+}
 
 function isModelInCooldown(model: string): boolean {
   const until = modelCooldownUntil.get(model);
@@ -1514,7 +1663,7 @@ function isTransientGeminiError(error: unknown): boolean {
   );
 }
 
-const MAX_CONCURRENT_GEMINI = 2;
+const MAX_CONCURRENT_GEMINI = Math.max(1, Math.min(8, Number(process.env.GEMINI_MAX_CONCURRENCY) || 4));
 let activeGeminiSlots = 0;
 const geminiSlotWaiters: Array<() => void> = [];
 let lastGeminiDispatchAt = 0;
@@ -1576,6 +1725,49 @@ async function withTransientRetry<T>(
   throw lastError;
 }
 
+const IMAGE_MODEL_ID = (process.env.GEMINI_IMAGE_MODEL || 'gemini-2.5-flash-image').trim();
+const RASTER_IMAGES_ENABLED = (process.env.EHA_IMAGE_RASTER || 'on').trim().toLowerCase() !== 'off';
+
+/**
+ * Tries to generate a real picture (PNG/JPEG) with Gemini's image model.
+ * Returns a data URL, or null when the model is not available for this key / quota,
+ * so the caller can fall back to the SVG illustration path.
+ */
+async function generateRasterImage(
+  ai: GoogleGenAI,
+  parts: Array<{text?: string; inlineData?: {data: string; mimeType: string}}>,
+  aspectRatio: string
+): Promise<{dataUrl: string; caption: string} | null> {
+  if (!RASTER_IMAGES_ENABLED || isModelInCooldown(IMAGE_MODEL_ID)) return null;
+  try {
+    const resp = await runWithGeminiSlot(() =>
+      ai.models.generateContent({
+        model: IMAGE_MODEL_ID,
+        contents: {parts} as never,
+        config: {
+          responseModalities: ['IMAGE', 'TEXT'],
+          imageConfig: {aspectRatio},
+        } as never,
+      })
+    );
+    const outParts = (resp.candidates?.[0]?.content?.parts || []) as Array<{
+      text?: string;
+      inlineData?: {data?: string; mimeType?: string};
+    }>;
+    const img = outParts.find((p) => p.inlineData?.data);
+    if (!img?.inlineData?.data) return null;
+    clearModelCooldown(IMAGE_MODEL_ID);
+    const mime = img.inlineData.mimeType || 'image/png';
+    const caption = outParts.map((p) => p.text || '').join(' ').trim().slice(0, 300);
+    return {dataUrl: `data:${mime};base64,${img.inlineData.data}`, caption};
+  } catch (err) {
+    if (isFatalApiKeyError(err)) throw err;
+    tripModelCooldown(IMAGE_MODEL_ID, err);
+    console.warn('[image] raster model unavailable, using SVG fallback:', (err as Error)?.message || err);
+    return null;
+  }
+}
+
 async function generateTextWithFallback(
   ai: GoogleGenAI,
   params: {
@@ -1587,20 +1779,30 @@ async function generateTextWithFallback(
     tools?: unknown[];
     retryOptions?: TransientRetryOptions;
     fastMode?: boolean;
+    temperature?: number;
   }
 ) {
-  const PRIMARY_MODEL = 'gemini-3.1-flash-lite';
-  const SECONDARY_MODEL = 'gemini-4-hydrogen';
+  const PRIMARY_MODEL = FAST_MODEL_ID;
+  const SECONDARY_MODEL = QUALITY_MODEL_ID;
 
   const invokeModel = async (model: string, thinkingLevel: ThinkingLevel) => {
+    // Thinking tokens count toward the output limit, so give thinking models
+    // extra room. Otherwise a long JSON answer can be cut off mid-way.
+    const thinkingHeadroom =
+      thinkingLevel === ThinkingLevel.MEDIUM || thinkingLevel === ThinkingLevel.HIGH ? 8192 : 0;
+    const outputLimit = params.maxOutputTokens
+      ? Math.min(65_536, params.maxOutputTokens + thinkingHeadroom)
+      : undefined;
     return await runWithGeminiSlot(async () => {
       const resp = await ai.models.generateContent({
         model,
         contents: params.contents as never,
         config: {
           systemInstruction: params.systemInstruction,
+          temperature: params.temperature ?? AI_TEMPERATURE,
+          seed: AI_SEED,
           thinkingConfig: {thinkingLevel},
-          ...(params.maxOutputTokens ? {maxOutputTokens: params.maxOutputTokens} : {}),
+          ...(outputLimit ? {maxOutputTokens: outputLimit} : {}),
           ...(params.responseMimeType ? {responseMimeType: params.responseMimeType} : {}),
           ...(params.responseSchema ? {responseSchema: params.responseSchema as never} : {}),
           ...(params.tools ? {tools: params.tools as never} : {}),
@@ -1610,6 +1812,42 @@ async function generateTextWithFallback(
       return resp;
     });
   };
+
+  // Quality-first routing: anything not marked fastMode tries the stronger
+  // model first. If it is rate-limited, overloaded, not available for this key
+  // or fails for any model-specific reason, fall through to the fast chain
+  // below, so the user still gets an answer.
+  if (
+    QUALITY_ROUTING_ENABLED &&
+    params.fastMode !== true &&
+    SECONDARY_MODEL !== PRIMARY_MODEL &&
+    !isModelInCooldown(SECONDARY_MODEL)
+  ) {
+    try {
+      return await invokeModel(SECONDARY_MODEL, ThinkingLevel.MEDIUM);
+    } catch (qualityErr) {
+      if (isFatalApiKeyError(qualityErr)) throw qualityErr;
+      if (isTransientGeminiError(qualityErr)) {
+        tripModelCooldown(SECONDARY_MODEL, qualityErr);
+      } else {
+        const status = (qualityErr as {status?: number})?.status;
+        const msg = String((qualityErr as {message?: string})?.message || '');
+        if (
+          status === 404 ||
+          status === 403 ||
+          /not found|not supported|not available|permission|does not exist/i.test(msg)
+        ) {
+          // Model is not usable with this key: stop retrying it for a while.
+          modelCooldownUntil.set(SECONDARY_MODEL, Date.now() + MODEL_UNAVAILABLE_COOLDOWN_MS);
+        }
+      }
+      console.warn(
+        `[EHA AI] ${SECONDARY_MODEL} failed (${String(
+          (qualityErr as {message?: string})?.message || qualityErr
+        ).slice(0, 140)}); falling back to ${PRIMARY_MODEL}.`
+      );
+    }
+  }
 
   const primaryThinking = ThinkingLevel.MINIMAL;
   const secondaryThinking = ThinkingLevel.LOW;
@@ -1691,7 +1929,7 @@ function mapGeminiError(error: unknown): {status: number; message: string} {
   }
   if (errObj?.status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
     return {
-      status: 429,
+      status: 503,
       message: 'الخادم يعالج طلبات متزامنة كثيرة حالياً، حاول إعادة الضغط مرة أخرى.',
     };
   }
@@ -1701,7 +1939,7 @@ function mapGeminiError(error: unknown): {status: number; message: string} {
     rawMessage.includes('UNAVAILABLE')
   ) {
     return {
-      status: 429,
+      status: 503,
       message: 'الخدمة تشهد ضغطاً عابراً في هذه اللحظة، حاول مرة أخرى.',
     };
   }
@@ -1738,40 +1976,31 @@ function buildLanguageStyleInstruction(language: LanguageId, dialect: DialectId)
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  if (!isAuthSecretConfigured()) {
+    console.warn(
+      '[EHA security] AUTH_SECRET is not set. Sessions are signed with a key derived from public project ids. ' +
+        'Add a random AUTH_SECRET (32+ characters) in Settings > Secrets, then restart.'
+    );
+  }
+
+  // Safe defaults that do not interfere with the AI Studio preview iframe
+  // (no X-Frame-Options / CSP here on purpose).
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Public auth endpoints only ever need tiny bodies. These parsers run first
+  // (body-parser skips a request that is already parsed), so an anonymous
+  // visitor can no longer make the server buffer a 500 MB body on /api/auth/*.
+  app.use('/api/auth', express.json({limit: '256kb'}));
+  app.use('/api/auth', express.urlencoded({extended: true, limit: '256kb'}));
+
   app.use(express.json({limit: '500mb'}));
   app.use(express.urlencoded({extended: true, limit: '500mb'}));
-
-  const httpServer = http.createServer(app);
-  httpServer.maxConnections = 2000;
-  httpServer.requestTimeout = 0;
-  httpServer.headersTimeout = 120000;
-  httpServer.keepAliveTimeout = 65000;
-
-  const isDevCommand =
-    process.env.npm_lifecycle_event === 'dev' ||
-    process.execArgv.some((arg) => arg.includes('tsx')) ||
-    process.argv.some((arg) => arg.includes('--port'));
-  const distDir = path.resolve(process.cwd(), 'dist');
-  const distIndexExists = fsSync.existsSync(path.join(distDir, 'index.html'));
-  const useViteDevMiddleware =
-    process.env.NODE_ENV !== 'production' && (isDevCommand || !distIndexExists);
-
-  const viteReadyPromise = useViteDevMiddleware
-    ? import('vite')
-        .then(({createServer: createViteServer}) =>
-          createViteServer({
-            server: {
-              middlewareMode: true,
-              ws: {server: httpServer},
-            },
-            appType: 'spa',
-          })
-        )
-        .catch((err) => {
-          console.error('Failed to start Vite middleware:', err);
-          throw err;
-        })
-    : null;
 
   const requireAuth: express.RequestHandler = async (req, res, next) => {
     try {
@@ -1807,7 +2036,7 @@ async function startServer() {
           }
         }
         if (!hasCustomHeader && !originMatchesHost) {
-          res.status(401).json({error: 'طلب غير مصرح به.'});
+          res.status(403).json({error: 'طلب غير مصرح به.'});
           return;
         }
       }
@@ -1824,7 +2053,7 @@ async function startServer() {
       }
       const subStatus = isUserSubscriptionValid(user);
       if (!subStatus.valid) {
-        res.status(401).json({
+        res.status(403).json({
           error:
             subStatus.reason === 'PENDING_APPROVAL'
               ? 'حسابك بانتظار موافقة مدير المنصة للتفعيل.'
@@ -1844,7 +2073,7 @@ async function startServer() {
         !req.path.startsWith('/api/auth/') &&
         req.path !== '/api/site-settings'
       ) {
-        res.status(423).json({
+        res.status(503).json({
           code: 'MAINTENANCE_MODE',
           error:
             siteSettings.maintenanceMessage ||
@@ -1863,7 +2092,7 @@ async function startServer() {
   const requireAdmin: express.RequestHandler = (req, res, next) => {
     const user = (req as AuthedRequest).authUser;
     if (!user || user.role !== 'admin') {
-      res.status(401).json({error: 'هذه الصلاحية مخصصة لحساب المدير فقط.'});
+      res.status(403).json({error: 'هذه الصلاحية مخصصة لحساب المدير فقط.'});
       return;
     }
     next();
@@ -2055,7 +2284,7 @@ async function startServer() {
         return;
       }
       if (code === 'ADMIN_EMAIL_MISMATCH') {
-        res.status(401).json({error: 'تفعيل حساب المدير لأول مرة مسموح فقط ببريد مدير المنصة المعتمد.'});
+        res.status(403).json({error: 'تفعيل حساب المدير لأول مرة مسموح فقط ببريد مدير المنصة المعتمد.'});
         return;
       }
       if (code === 'INVALID_EMAIL') {
@@ -2069,6 +2298,35 @@ async function startServer() {
       res.status(500).json({error: 'تعذر تفعيل حساب المدير.'});
     }
   });
+
+  // Failed-login throttling (per IP and per account identifier). Stops password
+  // guessing and protects the event loop from repeated synchronous scrypt work.
+  const loginFailMap = new Map<string, {count: number; resetAt: number}>();
+  const LOGIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+  const loginFailLimit = (key: string): number => (key.startsWith('ip:') ? 40 : 10);
+  const isLoginBlocked = (key: string): boolean => {
+    const entry = loginFailMap.get(key);
+    if (!entry) return false;
+    if (Date.now() > entry.resetAt) {
+      loginFailMap.delete(key);
+      return false;
+    }
+    return entry.count >= loginFailLimit(key);
+  };
+  const recordLoginFailure = (key: string): void => {
+    const now = Date.now();
+    if (loginFailMap.size > 5000) {
+      for (const [k, v] of loginFailMap.entries()) {
+        if (now > v.resetAt) loginFailMap.delete(k);
+      }
+    }
+    const entry = loginFailMap.get(key);
+    if (!entry || now > entry.resetAt) {
+      loginFailMap.set(key, {count: 1, resetAt: now + LOGIN_FAIL_WINDOW_MS});
+    } else {
+      entry.count += 1;
+    }
+  };
 
   app.post('/api/auth/login', async (req, res) => {
     try {
@@ -2093,35 +2351,47 @@ async function startServer() {
         return;
       }
 
+      const loginIpKey = `ip:${String(req.ip || 'unknown')}`;
+      const loginIdKey = `id:${identifier.trim().toLowerCase().replace(/\s+/g, '').slice(0, 200)}`;
+      if (isLoginBlocked(loginIpKey) || isLoginBlocked(loginIdKey)) {
+        res.status(429).json({
+          error: 'محاولات دخول خاطئة كثيرة، يرجى الانتظار ١٥ دقيقة ثم المحاولة مجدداً.',
+        });
+        return;
+      }
+
       const result = await authenticateUser(identifier, password);
       if ('error' in result) {
         if (result.error === 'PENDING_APPROVAL') {
-          res.status(423).json({
+          res.status(403).json({
             code: 'PENDING_APPROVAL',
             error: 'تم استلام طلب حسابك بنجاح، وهو الآن بانتظار موافقة مدير المنصة لتفعيله.',
           });
           return;
         }
         if (result.error === 'ACCOUNT_REJECTED') {
-          res.status(423).json({
+          res.status(403).json({
             error: 'عذراً، لم تتم الموافقة على طلب هذا الحساب من قبل الإدارة.',
           });
           return;
         }
         if (result.error === 'ACCOUNT_DISABLED') {
-          res.status(423).json({error: 'تم إيقاف هذا الحساب مؤقتاً من قبل المدير.'});
+          res.status(403).json({error: 'تم إيقاف هذا الحساب مؤقتاً من قبل المدير.'});
           return;
         }
         if (result.error === 'SUBSCRIPTION_EXPIRED') {
-          res.status(423).json({
+          res.status(403).json({
             error: 'انتهت مدة اشتراكك، يرجى التواصل مع المدير لتجديد الاشتراك.',
           });
           return;
         }
+        recordLoginFailure(loginIpKey);
+        recordLoginFailure(loginIdKey);
         res.status(401).json({error: 'بيانات الدخول غير صحيحة.'});
         return;
       }
 
+      loginFailMap.delete(loginIdKey);
       await logUserActivity(result.user.id, 'login', 'تسجيل الدخول إلى المنصة');
       await broadcastAdminVaultUpdate(req, {
         userId: result.user.id,
@@ -2166,12 +2436,12 @@ async function startServer() {
       if (!verifiedEmail) {
         const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
         if (!fsSync.existsSync(cfgPath)) {
-          res.status(500).json({error: 'إعدادات المصادقة السحابية غير مكتملة بعد.'});
+          res.status(503).json({error: 'إعدادات المصادقة السحابية غير مكتملة بعد.'});
           return;
         }
         const cfg = JSON.parse(fsSync.readFileSync(cfgPath, 'utf8')) as {apiKey?: string};
         if (!cfg.apiKey) {
-          res.status(500).json({error: 'مفتاح التحقق غير مهيأ.'});
+          res.status(503).json({error: 'مفتاح التحقق غير مهيأ.'});
           return;
         }
 
@@ -2233,15 +2503,15 @@ async function startServer() {
           return;
         }
         if (result.error === 'ACCOUNT_REJECTED') {
-          res.status(423).json({error: 'لم تتم الموافقة على هذا الحساب من قبل الإدارة.'});
+          res.status(403).json({error: 'لم تتم الموافقة على هذا الحساب من قبل الإدارة.'});
           return;
         }
         if (result.error === 'ACCOUNT_DISABLED') {
-          res.status(423).json({error: 'تم إيقاف هذا الحساب مؤقتاً من قبل المدير.'});
+          res.status(403).json({error: 'تم إيقاف هذا الحساب مؤقتاً من قبل المدير.'});
           return;
         }
         if (result.error === 'SUBSCRIPTION_EXPIRED') {
-          res.status(423).json({error: 'انتهت مدة اشتراكك، يرجى التواصل مع المدير.'});
+          res.status(403).json({error: 'انتهت مدة اشتراكك، يرجى التواصل مع المدير.'});
           return;
         }
         res.status(400).json({error: 'البريد الإلكتروني غير صالح.'});
@@ -2284,7 +2554,7 @@ async function startServer() {
 
   app.post('/api/auth/register', async (req, res) => {
     const ip = String(req.ip || 'unknown');
-    if (!checkAuthRateLimit(`reg:${ip}`, 1000)) {
+    if (!checkAuthRateLimit(`reg:${ip}`, 60)) {
       res.status(429).json({error: 'تم إرسال طلبات كثيرة مؤقتاً، يرجى المحاولة بعد قليل.'});
       return;
     }
@@ -2411,7 +2681,7 @@ async function startServer() {
         return;
       }
       if (code === 'ACCOUNT_DISABLED') {
-        res.status(423).json({error: 'تم إيقاف هذا الحساب من قبل المدير.'});
+        res.status(403).json({error: 'تم إيقاف هذا الحساب من قبل المدير.'});
         return;
       }
       res.status(400).json({error: 'البريد/اسم المستخدم أو رمز الاسترداد غير صحيح.'});
@@ -2507,7 +2777,7 @@ async function startServer() {
   app.delete('/api/profile/me', requireAuth, async (req, res) => {
     const user = (req as AuthedRequest).authUser!;
     if (user.role === 'admin') {
-      res.status(400).json({error: 'لا يمكن لمدير المنصة حذف حسابه.'});
+      res.status(403).json({error: 'لا يمكن لمدير المنصة حذف حسابه.'});
       return;
     }
     const ok = await softDeleteUserAccount(user.id);
@@ -2523,7 +2793,7 @@ async function startServer() {
   app.post('/api/profile/deactivate', requireAuth, async (req, res) => {
     const user = (req as AuthedRequest).authUser!;
     if (user.role === 'admin') {
-      res.status(400).json({error: 'لا يمكن لمدير المنصة إلغاء تنشيط حسابه.'});
+      res.status(403).json({error: 'لا يمكن لمدير المنصة إلغاء تنشيط حسابه.'});
       return;
     }
     const updated = await updateUserAccount(user.id, {isActive: false});
@@ -2749,7 +3019,7 @@ async function startServer() {
         return;
       }
       if (targetUser.role === 'admin' && body.isActive === false) {
-        res.status(400).json({error: 'لا يمكن إلغاء تنشيط حساب المدير.'});
+        res.status(403).json({error: 'لا يمكن إلغاء تنشيط حساب المدير.'});
         return;
       }
       const updated = await updateUserAccount(targetId, {
@@ -2821,7 +3091,7 @@ async function startServer() {
     }
     const targetUser = await findUserById(targetId);
     if (targetUser?.role === 'admin') {
-      res.status(400).json({error: 'لا يمكن حذف حساب المدير.'});
+      res.status(403).json({error: 'لا يمكن حذف حساب المدير.'});
       return;
     }
     const deleted = await deleteUserAccount(targetId);
@@ -2883,12 +3153,15 @@ async function startServer() {
         'tmp',
         '.tmp',
         'coverage',
+        // Runtime data: session signing secret, users backup, uploaded files.
+        'eha-data',
       ]);
 
       const shouldSkipFile = (relPath: string, name: string, size: number) => {
         if (size > 20 * 1024 * 1024) return true;
         const lower = name.toLowerCase();
         if (lower.startsWith('.env') && lower !== '.env.example') return true;
+        if (lower === '.hmac-secret' || lower === 'users-backup.json') return true;
         if (
           lower.endsWith('.db') ||
           lower.endsWith('.sqlite') ||
@@ -3181,7 +3454,7 @@ async function startServer() {
       return;
     }
     if (authUser.role !== 'admin' && item.uploadedByEmail !== authUser.email) {
-      res.status(401).json({error: 'لا تملك صلاحية حذف هذا الملف.'});
+      res.status(403).json({error: 'لا تملك صلاحية حذف هذا الملف.'});
       return;
     }
     await deleteEhaDItem(item.id);
@@ -3274,7 +3547,7 @@ async function startServer() {
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر استخراج الكتابة من الصورة، حاول بصورة أوضح.') as Error & {status?: number};
-      err.status = 500;
+      err.status = 502;
       throw err;
     }
 
@@ -3313,7 +3586,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -3454,7 +3727,7 @@ async function startServer() {
       const mimeType = part?.inlineData?.mimeType || 'audio/wav';
 
       if (!base64Audio) {
-        res.status(500).json({
+        res.status(502).json({
           error: 'لم يرد ملف صوتي من النموذج. جرّب تقصير النص قليلاً أو المحاولة مرة أخرى.',
         });
         return;
@@ -3531,7 +3804,7 @@ async function startServer() {
 
       const rewritten = (response.text ?? '').trim();
       if (!rewritten) {
-        res.status(500).json({error: 'تعذر صياغة النص، حاول مرة أخرى.'});
+        res.status(502).json({error: 'تعذر صياغة النص، حاول مرة أخرى.'});
         return;
       }
 
@@ -3817,7 +4090,7 @@ async function startServer() {
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر توليد الملخص، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 500;
+      err.status = 502;
       throw err;
     }
 
@@ -3851,7 +4124,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -3889,7 +4162,7 @@ async function startServer() {
         sourceLabel: RESEARCH_SOURCE_LABELS[source],
       });
     } catch (error) {
-      res.status(500).json({
+      res.status(502).json({
         error:
           error instanceof Error
             ? `تعذر الاتصال بقاعدة PubMed الآن: ${error.message}`
@@ -4331,7 +4604,7 @@ ${JSON.stringify(chunk)}`,
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر تلخيص الملزمة، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 500;
+      err.status = 502;
       throw err;
     }
 
@@ -4367,7 +4640,7 @@ ${JSON.stringify(chunk)}`,
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -4385,8 +4658,8 @@ ${JSON.stringify(chunk)}`,
       };
 
       const slides = Array.isArray(body.slides) ? body.slides : [];
-      if (slides.length === 0 || slides.length > 12) {
-        res.status(400).json({error: 'عدد الشرائح يجب أن يكون بين ١ و ١٢ شريحة.'});
+      if (slides.length === 0 || slides.length > 40) {
+        res.status(400).json({error: 'عدد الشرائح يجب أن يكون بين 1 و 40 شريحة.'});
         return;
       }
 
@@ -4421,7 +4694,7 @@ ${JSON.stringify(chunk)}`,
           '-i',
           wavPath,
           '-vf',
-          'scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=0x0B1120,fade=t=in:st=0:d=0.35',
+          'scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=0x0B1120,format=yuv420p,fade=t=in:st=0:d=0.35',
           '-c:v',
           'libx264',
           '-preset',
@@ -4658,6 +4931,8 @@ ${JSON.stringify(chunk)}`,
                 contents: partsPayload,
                 config: {
                   maxOutputTokens: 32768,
+                  temperature: 0,
+                  seed: AI_SEED,
                 },
               });
               clearModelCooldown(TRANSCRIBE_MODEL);
@@ -4902,7 +5177,7 @@ ${JSON.stringify(chunk)}`,
           'pcm_s16le',
           cleanWavPath,
         ],
-        {timeout: 300000}
+        {timeout: LONG_MEDIA_TIMEOUT_MS}
       );
       const wavStat = await fs.stat(cleanWavPath).catch(() => null);
       if (wavStat && wavStat.size > 1000) wavReady = true;
@@ -4928,7 +5203,7 @@ ${JSON.stringify(chunk)}`,
           'pcm_s16le',
           cleanWavPath,
         ],
-        {timeout: 300000}
+        {timeout: LONG_MEDIA_TIMEOUT_MS}
       ).catch(() => {});
       const wavStat = await fs.stat(cleanWavPath).catch(() => null);
       if (wavStat && wavStat.size > 1000) wavReady = true;
@@ -4979,7 +5254,7 @@ ${JSON.stringify(chunk)}`,
           '1',
           segPattern,
         ],
-        {timeout: 300000}
+        {timeout: LONG_MEDIA_TIMEOUT_MS}
       );
     } catch {
       await execFileAsync(
@@ -5007,7 +5282,7 @@ ${JSON.stringify(chunk)}`,
           '1',
           segPattern,
         ],
-        {timeout: 300000}
+        {timeout: LONG_MEDIA_TIMEOUT_MS}
       ).catch(() => {});
     }
 
@@ -5516,7 +5791,7 @@ ${JSON.stringify(chunk)}`,
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر تحليل النص المفرّغ، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 500;
+      err.status = 502;
       throw err;
     }
 
@@ -5555,7 +5830,7 @@ ${JSON.stringify(chunk)}`,
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -5657,19 +5932,38 @@ ${JSON.stringify(chunk)}`,
     parts.push({text: fullPrompt});
 
     const ai = createAiClient();
+
+    // 1) Real picture from Gemini's image model (best quality, correct text, true shading).
+    const rasterPrompt = [
+      `Create a high-quality ${aspectRatio} image.`,
+      `Style: ${styleInstruction}.`,
+      `Subject: ${rawPrompt}`,
+      'Scientific accuracy matters: correct anatomy and proportions, clean composition, no watermark.',
+      'Keep any text labels short, correctly spelled and clearly legible; avoid paragraphs of text.',
+    ].join('\n');
+    const rasterParts = parts.length > 1 ? [...parts.slice(0, -1), {text: rasterPrompt}] : [{text: rasterPrompt}];
+    const raster = await generateRasterImage(ai, rasterParts, aspectRatio);
+    if (raster) {
+      if (user) {
+        logUserActivity(user.id, 'images', 'توليد الصور الإبداعية', rawPrompt.slice(0, 60));
+      }
+      return {imageUrl: raster.dataUrl, aspectRatio, captionText: raster.caption};
+    }
+
+    // 2) Fallback: SVG illustration written by the text model.
     const response = await generateTextWithFallback(ai, {
       contents: {parts},
       systemInstruction:
         'You are an award-winning medical & scientific editorial illustrator specializing in ultra-detailed layered vector illustrations with anatomical precision, cinematic shading, and clean composition.',
       responseMimeType: 'application/json',
       responseSchema: svgSchema,
-      maxOutputTokens: 8192,
+      maxOutputTokens: 16384,
     });
 
     const rawJson = (response.text ?? '').trim();
     if (!rawJson) {
       const err = new Error('تعذر توليد التصميم، جرّب توضيح الوصف قليلاً.') as Error & {status?: number};
-      err.status = 500;
+      err.status = 502;
       throw err;
     }
 
@@ -5683,7 +5977,7 @@ ${JSON.stringify(chunk)}`,
     const svgEnd = svgMarkup.lastIndexOf('</svg>');
     if (svgStart === -1 || svgEnd === -1) {
       const err = new Error('تعذر إخراج الرسم بشكل سليم، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 500;
+      err.status = 502;
       throw err;
     }
     svgMarkup = svgMarkup
@@ -5716,7 +6010,7 @@ ${JSON.stringify(chunk)}`,
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -5866,7 +6160,7 @@ ${JSON.stringify(chunk)}`,
       const jsonText = (response.text ?? '').trim();
       if (!jsonText) {
         const err = new Error('تعذر توليد البطاقات، حاول مرة أخرى.') as Error & {status?: number};
-        err.status = 500;
+        err.status = 502;
         throw err;
       }
       const parsed = safeParseModelJson<{
@@ -5981,7 +6275,7 @@ ${JSON.stringify(chunk)}`,
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -6436,7 +6730,7 @@ ${JSON.stringify(chunk)}`,
 
       const jsonText = (response.text ?? '').trim();
       if (!jsonText) {
-        res.status(500).json({error: 'تعذر إعداد الشرح، حاول مرة أخرى.'});
+        res.status(502).json({error: 'تعذر إعداد الشرح، حاول مرة أخرى.'});
         return;
       }
 
@@ -6565,7 +6859,7 @@ ${JSON.stringify(chunk)}`,
 
       const jsonText = (response.text ?? '').trim();
       if (!jsonText) {
-        res.status(500).json({error: 'تعذر تجهيز نموذج الهستري لهذا المرض، حاول مجدداً.'});
+        res.status(502).json({error: 'تعذر تجهيز نموذج الهستري لهذا المرض، حاول مجدداً.'});
         return;
       }
 
@@ -6618,7 +6912,7 @@ ${JSON.stringify(chunk)}`,
       const s = svgMarkup.indexOf('<svg');
       const e = svgMarkup.lastIndexOf('</svg>');
       if (s === -1 || e === -1) {
-        res.status(500).json({error: 'تعذر توليد الرسم التوضيحي، حاول مجدداً.'});
+        res.status(502).json({error: 'تعذر توليد الرسم التوضيحي، حاول مجدداً.'});
         return;
       }
       svgMarkup = svgMarkup
@@ -6796,7 +7090,7 @@ ${JSON.stringify(chunk)}`,
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر توليد مشاهد الكارتون، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 500;
+      err.status = 502;
       throw err;
     }
 
@@ -6883,7 +7177,7 @@ ${JSON.stringify(chunk)}`,
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -6912,8 +7206,10 @@ ${JSON.stringify(chunk)}`,
     const language: 'ar' | 'en' = body.language === 'en' ? 'en' : 'ar';
     const rawCount = Number(body.slideCount);
     const slideCount = Number.isFinite(rawCount)
-      ? Math.max(4, Math.min(20, Math.round(rawCount)))
+      ? Math.max(1, Math.min(PPT_MAX_SLIDES, Math.round(rawCount)))
       : 8;
+    // Long decks are generated in batches so a single answer never gets cut off.
+    const firstCount = Math.min(slideCount, PPT_BATCH_SIZE);
 
     const summarySchema = {
       type: Type.OBJECT,
@@ -6952,11 +7248,46 @@ ${JSON.stringify(chunk)}`,
             type: Type.OBJECT,
             properties: {
               title: {type: Type.STRING},
+              layout: {type: Type.STRING},
               bullets: {type: Type.ARRAY, items: {type: Type.STRING}},
               takeaway: {type: Type.STRING},
               narration: {type: Type.STRING},
+              leftTitle: {type: Type.STRING},
+              leftPoints: {type: Type.ARRAY, items: {type: Type.STRING}},
+              rightTitle: {type: Type.STRING},
+              rightPoints: {type: Type.ARRAY, items: {type: Type.STRING}},
+              cards: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {title: {type: Type.STRING}, text: {type: Type.STRING}},
+                  required: ['title', 'text'],
+                },
+              },
+              steps: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {title: {type: Type.STRING}, text: {type: Type.STRING}},
+                  required: ['title', 'text'],
+                },
+              },
+              stats: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {value: {type: Type.STRING}, label: {type: Type.STRING}},
+                  required: ['value', 'label'],
+                },
+              },
+              tableHeaders: {type: Type.ARRAY, items: {type: Type.STRING}},
+              tableRows: {
+                type: Type.ARRAY,
+                items: {type: Type.ARRAY, items: {type: Type.STRING}},
+              },
+              quote: {type: Type.STRING},
             },
-            required: ['title', 'bullets', 'takeaway', 'narration'],
+            required: ['title', 'layout', 'bullets', 'takeaway', 'narration'],
           },
         },
         disclaimer: {type: Type.STRING},
@@ -6968,22 +7299,28 @@ ${JSON.stringify(chunk)}`,
     const prompt =
       language === 'en'
         ? [
-            `Analyze the following reference content and design a polished Canva-style academic PowerPoint deck with EXACTLY ${slideCount} content slides inside the "slides" array:`,
+            `Analyze the following reference content and design a polished Canva-style academic PowerPoint deck with EXACTLY ${firstCount} content slides inside the "slides" array:`,
             'IMPORTANT LANGUAGE RULE: Write 100% of titles, subtitles, bullets, takeaways, narration, and headings in clear, concise, professional ENGLISH.',
-            `1) Generate EXACTLY ${slideCount} slides in "slides" (do NOT add a Thank You slide because the app appends it cleanly).`,
-            '2) Slide 1 must be a compelling Title/Intro slide with a strong main title, 3 concise agenda/key-focus bullets, and a punchy takeaway.',
-            '3) Slides 2..N should each cover one clear concept with 3-5 crisp, scannable bullets (max 14-18 words per bullet) and one short 1-sentence bottom takeaway.',
-            '4) If comparisons or data exist, structure a clean comparisonTable as well.',
-            `\n\nReference Content:\n${text.slice(0, 32000)}`,
+            `1) Generate EXACTLY ${firstCount} slides in "slides" (do NOT add a Thank You slide because the app appends it cleanly).`,
+            '2) Slide 1 must use layout "title": a compelling main title, 3 concise agenda/key-focus bullets, and a punchy takeaway.',
+            '3) Every slide ALWAYS fills "bullets" (3-5 crisp bullets, max 14 words each) plus a 1-sentence "takeaway" and a 2-3 sentence spoken "narration". "bullets" is the plain-text version of the slide.',
+            ...PPT_LAYOUT_RULES_EN,
+            '4) If comparisons or data exist, also structure a clean comparisonTable.',
+            ...(slideCount > firstCount ? [`This deck has ${slideCount} slides in total and will be written in several parts. Write ONLY the first ${firstCount} now, covering the beginning of the reference content at an unhurried pace so the remaining slides can continue from where you stop.`] : []),
+            '5) Use only facts present in the reference content. Never invent numbers, doses or statistics. Keep medical terms accurate.',
+            `\n\nReference Content:\n${text.slice(0, slideCount > firstCount ? 90000 : 32000)}`,
           ].join('\n')
         : [
-            `قم بتحليل النص التالي وتصميم عرض تقديمي احترافي بمستوى تصاميم Canva مكون من ${slideCount} شريحة محتوى بالضبط داخل مصفوفة "slides":`,
+            `قم بتحليل النص التالي وتصميم عرض تقديمي احترافي بمستوى تصاميم Canva مكون من ${firstCount} شريحة محتوى بالضبط داخل مصفوفة "slides":`,
             'قاعدة اللغة: اكتب جميع العناوين والنقاط والخلاصات وملاحظات الإلقاء باللغة العربية الفصحى الواضحة والمركزة (مع الإبقاء على المصطلحات الطبية/العلمية بالإنجليزية بين قوسين فقط عند الضرورة).',
-            `1) أنشئ ${slideCount} شريحة محتوى بالضبط داخل "slides" (ولا تضف شريحة Thank You لأن المنصة تضيفها تلقائياً).`,
-            '2) الشريحة الأولى هي شريحة الغلاف والمقدمة بعنوان جذاب و٣ نقاط محورية قصيرة.',
-            '3) كل شريحة من الشرائح التالية تغطي فكرة واحدة بـ ٣ إلى ٥ نقاط مركزة واضحة وقصيرة وخلاصة سريعة من سطر واحد.',
-            '4) إذا وجدت مقارنات أو جداول بيانات، ضمّنها في comparisonTable.',
-            `\n\nالمحتوى المرجعي:\n${text.slice(0, 32000)}`,
+            `1) أنشئ ${firstCount} شريحة محتوى بالضبط داخل "slides" (ولا تضف شريحة Thank You لأن المنصة تضيفها تلقائياً).`,
+            '2) الشريحة الأولى layout="title": عنوان جذاب و٣ نقاط محورية قصيرة وخلاصة.',
+            '3) كل شريحة تملأ دائماً "bullets" (٣ إلى ٥ نقاط قصيرة، بحد أقصى ١٤ كلمة للنقطة) و"takeaway" بجملة واحدة و"narration" بجملتين أو ثلاث للإلقاء. "bullets" هي النسخة النصية البسيطة للشريحة.',
+            ...PPT_LAYOUT_RULES_AR,
+            '4) إذا وجدت مقارنات أو جداول بيانات، ضمّنها أيضاً في comparisonTable.',
+            ...(slideCount > firstCount ? [`هذا العرض مكوّن من ${slideCount} شريحة في المجموع وسيُكتب على عدة أجزاء. اكتب الآن أول ${firstCount} شرائح فقط تغطي بداية المحتوى المرجعي بتمهّل حتى تكمل الأجزاء التالية من حيث تتوقف.`] : []),
+            '5) استخدم فقط المعلومات الموجودة في المحتوى المرجعي. لا تخترع أرقاماً أو جرعات أو إحصائيات، وحافظ على دقة المصطلحات الطبية.',
+            `\n\nالمحتوى المرجعي:\n${text.slice(0, slideCount > firstCount ? 90000 : 32000)}`,
           ].join('\n');
 
     const response = await generateTextWithFallback(ai, {
@@ -6995,21 +7332,76 @@ ${JSON.stringify(chunk)}`,
       responseMimeType: 'application/json',
       responseSchema: summarySchema,
       maxOutputTokens: 12288,
-      fastMode: true,
       retryOptions: {backgroundWaitOn429: true},
     });
 
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر توليد تفاصيل الشرائح، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 500;
+      err.status = 502;
       throw err;
     }
 
     const parsed = safeParseModelJson<MedicalSummaryData>(jsonText);
     parsed.direction = language === 'en' ? 'ltr' : 'rtl';
-    if (Array.isArray(parsed.slides) && parsed.slides.length > slideCount) {
-      parsed.slides = parsed.slides.slice(0, slideCount);
+    if (Array.isArray(parsed.slides) && parsed.slides.length > firstCount) {
+      parsed.slides = parsed.slides.slice(0, firstCount);
+    }
+    parsed.slides = (Array.isArray(parsed.slides) ? parsed.slides : []).map((slide, i) =>
+      normalizePptSlide(slide as unknown as Record<string, unknown>, i)
+    ) as unknown as typeof parsed.slides;
+    // Continuation batches for decks longer than one batch.
+    if (slideCount > firstCount) {
+      const slidesOnlySchema = {
+        type: Type.OBJECT,
+        properties: {slides: summarySchema.properties.slides},
+        required: ['slides'],
+      };
+      let guard = 0;
+      while ((parsed.slides?.length || 0) < slideCount && guard++ < 8) {
+        const have = parsed.slides.length;
+        const need = Math.min(PPT_BATCH_SIZE, slideCount - have);
+        const doneTitles = (parsed.slides as unknown as Array<{title?: string}>)
+          .map((sl, k) => `${k + 1}. ${String(sl.title || '').slice(0, 80)}`)
+          .join('\n');
+        const contPrompt =
+          language === 'en'
+            ? [
+                `Continue the same ${slideCount}-slide deck. Slides 1-${have} already exist:`,
+                doneTitles,
+                `Now write EXACTLY ${need} NEW slides (slides ${have + 1}-${have + need} of ${slideCount}) in "slides". Continue the material from where the previous slides stopped; never repeat a covered topic${have + need >= slideCount ? '; this is the final part, so close with a summary/key-takeaways slide' : ''}. Do NOT use layout "title" and do NOT add a Thank You slide.`,
+                'Every slide fills "bullets" (3-5 bullets, max 14 words), a 1-sentence "takeaway" and a 2-3 sentence "narration". Write 100% in English.',
+                ...PPT_LAYOUT_RULES_EN,
+                'Use only facts present in the reference content. Never invent numbers, doses or statistics.',
+                `\n\nReference Content:\n${text.slice(0, 90000)}`,
+              ].join('\n')
+            : [
+                `أكمل نفس العرض المكوّن من ${slideCount} شريحة. الشرائح 1-${have} موجودة مسبقاً:`,
+                doneTitles,
+                `اكتب الآن ${need} شريحة جديدة بالضبط (الشرائح ${have + 1}-${have + need} من ${slideCount}) داخل "slides". تابع المحتوى من حيث توقفت الشرائح السابقة ولا تكرر موضوعاً سبق${have + need >= slideCount ? '، وهذا هو الجزء الأخير فاختمه بشريحة ملخص/أهم الخلاصات' : ''}. لا تستخدم layout="title" ولا تضف شريحة Thank You.`,
+                'كل شريحة تملأ "bullets" (٣ إلى ٥ نقاط بحد أقصى ١٤ كلمة) و"takeaway" بجملة و"narration" بجملتين أو ثلاث. اكتب كل شيء بالعربية الفصحى مع إبقاء المصطلحات الطبية بالإنجليزية.',
+                ...PPT_LAYOUT_RULES_AR,
+                'استخدم فقط المعلومات الموجودة في المحتوى المرجعي ولا تخترع أرقاماً أو جرعات.',
+                `\n\nالمحتوى المرجعي:\n${text.slice(0, 90000)}`,
+              ].join('\n');
+        const contResp = await generateTextWithFallback(ai, {
+          contents: contPrompt,
+          systemInstruction:
+            language === 'en'
+              ? 'You are a world-class presentation designer and academic educator continuing a deck.'
+              : 'أنت مصمم عروض تقديمية عالمي وخبير أكاديمي تكمل عرضاً تقديمياً.',
+          responseMimeType: 'application/json',
+          responseSchema: slidesOnlySchema,
+          maxOutputTokens: 12288,
+          retryOptions: {backgroundWaitOn429: true},
+        });
+        const more = safeParseModelJson<{slides?: unknown[]}>((contResp.text ?? '').trim());
+        const extra = (Array.isArray(more.slides) ? more.slides : [])
+          .slice(0, need)
+          .map((sl, k) => normalizePptSlide(sl as Record<string, unknown>, have + k));
+        if (extra.length === 0) break;
+        (parsed.slides as unknown as unknown[]).push(...extra);
+      }
     }
     if (user) {
       logUserActivity(user.id, 'ppt_studio', 'مولد العروض التقديمية PPT', parsed.title || 'عرض تقديمي');
@@ -7033,7 +7425,7 @@ ${JSON.stringify(chunk)}`,
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -7526,7 +7918,7 @@ ${JSON.stringify(chunk)}`,
 
       const {response: upstream, finalUrl} = await safeExternalFetch(parsed.toString());
       if (!upstream.ok) {
-        res.status(500).json({
+        res.status(502).json({
           error: `تعذر الوصول إلى الرابط المطلوب (HTTP ${upstream.status}). تأكد من أن الرابط عام وصالح.`,
         });
         return;
@@ -7747,7 +8139,7 @@ ${JSON.stringify(chunk)}`,
         res.status(400).json({error: 'الرابط غير صالح أو غير مسموح بالاتصال به.'});
         return;
       }
-      res.status(500).json({
+      res.status(502).json({
         error: 'تعذر استخراج الملف من الرابط حالياً. تأكد من أن الرابط عام وغير محمي بتسجيل دخول.',
       });
     }
@@ -7790,7 +8182,7 @@ ${JSON.stringify(chunk)}`,
     } catch (err) {
       console.error('YouTube stream error:', err);
       if (!res.headersSent) {
-        res.status(500).json({
+        res.status(502).json({
           error:
             err instanceof Error && err.message
               ? err.message
@@ -7874,7 +8266,7 @@ ${JSON.stringify(chunk)}`,
       } catch (hlsErr) {
         console.error('HLS proxy mux error:', hlsErr);
         if (!res.headersSent) {
-          res.status(500).json({error: 'تعذر تحويل البث إلى ملف MP4 للتنزيل حالياً.'});
+          res.status(502).json({error: 'تعذر تحويل البث إلى ملف MP4 للتنزيل حالياً.'});
         } else {
           res.end();
         }
@@ -7944,7 +8336,7 @@ ${JSON.stringify(chunk)}`,
             await fs.rm(tmpDir, {recursive: true, force: true}).catch(() => {});
           }
         }
-        res.status(500).json({error: 'تعذر تنزيل الملف من المصدر.'});
+        res.status(502).json({error: 'تعذر تنزيل الملف من المصدر.'});
         return;
       }
       const disp = sanitizeDownloadFilename(entry.title, 'EHA-Media', entry.ext);
@@ -7966,7 +8358,7 @@ ${JSON.stringify(chunk)}`,
       res.end();
     } catch {
       if (!res.headersSent) {
-        res.status(500).json({error: 'انقطع الاتصال أثناء تنزيل الوسائط.'});
+        res.status(502).json({error: 'انقطع الاتصال أثناء تنزيل الوسائط.'});
       } else {
         res.end();
       }
@@ -7992,12 +8384,12 @@ ${JSON.stringify(chunk)}`,
         `https://api.alquran.cloud/v1/surah/${num}/editions/quran-uthmani,ar.muyassar`
       );
       if (!upstream.ok) {
-        res.status(500).json({error: 'تعذر جلب السورة من مصدر المصحف حالياً.'});
+        res.status(502).json({error: 'تعذر جلب السورة من مصدر المصحف حالياً.'});
         return;
       }
       const json = (await upstream.json()) as {data?: unknown[]};
       if (!Array.isArray(json.data) || json.data.length === 0) {
-        res.status(500).json({error: 'بيانات السورة غير مكتملة.'});
+        res.status(502).json({error: 'بيانات السورة غير مكتملة.'});
         return;
       }
       const payload = {editions: json.data};
@@ -8008,7 +8400,7 @@ ${JSON.stringify(chunk)}`,
       quranApiCache.set(cacheKey, payload);
       res.json(payload);
     } catch {
-      res.status(500).json({error: 'تعذر الاتصال بخدمة المصحف الشريف.'});
+      res.status(502).json({error: 'تعذر الاتصال بخدمة المصحف الشريف.'});
     }
   });
 
@@ -8030,7 +8422,7 @@ ${JSON.stringify(chunk)}`,
         fetch(`https://api.alquran.cloud/v1/page/${page}/ar.muyassar`),
       ]);
       if (!uthmaniRes.ok) {
-        res.status(500).json({error: 'تعذر جلب صفحة المصحف حالياً.'});
+        res.status(502).json({error: 'تعذر جلب صفحة المصحف حالياً.'});
         return;
       }
       const uthJson = (await uthmaniRes.json()) as {
@@ -8055,7 +8447,7 @@ ${JSON.stringify(chunk)}`,
 
       const ayahs = Array.isArray(uthJson.data?.ayahs) ? uthJson.data!.ayahs : [];
       if (ayahs.length === 0) {
-        res.status(500).json({error: 'بيانات الصفحة غير مكتملة.'});
+        res.status(502).json({error: 'بيانات الصفحة غير مكتملة.'});
         return;
       }
       const tafsirMap: Record<number, string> = {};
@@ -8077,7 +8469,7 @@ ${JSON.stringify(chunk)}`,
       quranApiCache.set(cacheKey, payload);
       res.json(payload);
     } catch {
-      res.status(500).json({error: 'تعذر الاتصال بخدمة المصحف الشريف.'});
+      res.status(502).json({error: 'تعذر الاتصال بخدمة المصحف الشريف.'});
     }
   });
 
@@ -8139,7 +8531,7 @@ ${JSON.stringify(chunk)}`,
       quranApiCache.set(cacheKey, payload);
       res.json(payload);
     } catch {
-      res.status(500).json({error: 'تعذر البحث في المصحف الشريف حالياً.'});
+      res.status(502).json({error: 'تعذر البحث في المصحف الشريف حالياً.'});
     }
   });
 
@@ -8624,7 +9016,7 @@ ${JSON.stringify(chunk)}`,
                   'copy',
                   sourceVideoPath,
                 ],
-                {timeout: 240000}
+                {timeout: LONG_MEDIA_TIMEOUT_MS}
               )
             );
           } else {
@@ -8645,7 +9037,7 @@ ${JSON.stringify(chunk)}`,
                     if (done) break;
                     if (value) {
                       bytes += value.byteLength;
-                      if (bytes > 700 * 1024 * 1024) throw new Error('حجم الفيديو الخارجي كبير جداً.');
+                      if (bytes > MAX_REMOTE_MEDIA_BYTES) throw new Error('حجم الفيديو الخارجي كبير جداً.');
                       await fh.write(value);
                     }
                   }
@@ -8830,7 +9222,8 @@ ${JSON.stringify(chunk)}`,
           durationSec = 0;
         }
 
-        const stepSec = durationSec <= 900 ? 2 : durationSec <= 2700 ? 3 : 4;
+        const stepSec =
+          durationSec <= 900 ? 2 : durationSec <= 2700 ? 3 : durationSec <= 7200 ? 4 : durationSec <= 18000 ? 8 : 15;
         const framesDir = path.join(tmpDir, 'frames');
         await fs.mkdir(framesDir, {recursive: true});
 
@@ -8847,7 +9240,7 @@ ${JSON.stringify(chunk)}`,
               `fps=1/${stepSec},scale=64:36,format=gray`,
               path.join(framesDir, 'thumb_%05d.pgm'),
             ],
-            {timeout: 300000}
+            {timeout: LONG_MEDIA_TIMEOUT_MS}
           )
         ).catch(() => {});
 
@@ -8943,10 +9336,10 @@ ${JSON.stringify(chunk)}`,
           }
 
           let picked = chosen.length > 0 ? chosen : [samples[0]];
-          if (picked.length > 160) {
+          if (picked.length > MAX_VIDEO_SLIDES) {
             const downsampled: typeof samples = [];
-            for (let i = 0; i < 160; i++) {
-              const idx = Math.min(picked.length - 1, Math.floor((i * picked.length) / 160));
+            for (let i = 0; i < MAX_VIDEO_SLIDES; i++) {
+              const idx = Math.min(picked.length - 1, Math.floor((i * picked.length) / MAX_VIDEO_SLIDES));
               downsampled.push(picked[idx]);
             }
             picked = downsampled;
@@ -8975,7 +9368,7 @@ ${JSON.stringify(chunk)}`,
                   '2',
                   path.join(framesDir, `${batchPrefix}%04d.jpg`),
                 ],
-                {timeout: 300000}
+                {timeout: LONG_MEDIA_TIMEOUT_MS}
               )
             );
             const batchFiles = (await fs.readdir(framesDir).catch(() => [] as string[]))
@@ -9387,7 +9780,7 @@ ${JSON.stringify(chunk)}`,
                 '-1',
                 outPath,
               ],
-              {timeout: 600000}
+              {timeout: LONG_MEDIA_TIMEOUT_MS}
             )
           );
           outMime = 'video/webm';
@@ -9422,7 +9815,7 @@ ${JSON.stringify(chunk)}`,
                 '-1',
                 outPath,
               ],
-              {timeout: 600000}
+              {timeout: LONG_MEDIA_TIMEOUT_MS}
             )
           );
           outMime = outExt === 'mov' ? 'video/quicktime' : outExt === 'mkv' ? 'video/x-matroska' : 'video/mp4';
@@ -9451,7 +9844,7 @@ ${JSON.stringify(chunk)}`,
           outMime = 'audio/ogg';
         }
         ffArgs.push(outPath);
-        await runQueuedMediaJob(() => execFileAsync('ffmpeg', ffArgs, {timeout: 300000}));
+        await runQueuedMediaJob(() => execFileAsync('ffmpeg', ffArgs, {timeout: LONG_MEDIA_TIMEOUT_MS}));
       } else if (ext === 'pdf') {
         outExt = 'pdf';
         outMime = 'application/pdf';
@@ -9474,7 +9867,7 @@ ${JSON.stringify(chunk)}`,
               `-sOutputFile=${outPath}`,
               inPath,
             ],
-            {timeout: 300000}
+            {timeout: LONG_MEDIA_TIMEOUT_MS}
           )
         );
       } else if (['jpg', 'jpeg', 'png', 'webp'].includes(ext)) {
@@ -9810,7 +10203,7 @@ ${JSON.stringify(chunk)}`,
     const jsonText = (response.text ?? '').trim();
     if (!jsonText) {
       const err = new Error('تعذر إتمام التدقيق الإملائي، حاول مرة أخرى.') as Error & {status?: number};
-      err.status = 500;
+      err.status = 502;
       throw err;
     }
 
@@ -9851,7 +10244,7 @@ ${JSON.stringify(chunk)}`,
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -9869,7 +10262,7 @@ ${JSON.stringify(chunk)}`,
       res.json(result);
     } catch (error) {
       const errObj = error as {status?: number; message?: string};
-      if (errObj?.status === 400 || errObj?.status === 500) {
+      if (errObj?.status === 400 || errObj?.status === 502) {
         res.status(errObj.status).json({error: errObj.message});
         return;
       }
@@ -10490,7 +10883,7 @@ ${JSON.stringify(chunk)}`,
                   if (done) break;
                   if (value) {
                     downloaded += value.byteLength;
-                    if (downloaded > 650 * 1024 * 1024) {
+                    if (downloaded > MAX_REMOTE_MEDIA_BYTES) {
                       throw new Error('حجم الفيديو الخارجي كبير جداً للتحميل السريع عبر الرابط.');
                     }
                     await fileHandle.write(value);
@@ -10892,22 +11285,40 @@ ${JSON.stringify(chunk)}`,
     try {
       const stat = await fs.stat(filePath);
       const fileSize = stat.size;
-      const isInline = req.query.inline === '1' || req.query.inline === 'true';
+      // The MIME type is supplied by the uploader. Never let a browser render an
+      // uploaded HTML/XML/script/SVG file on the app origin (stored XSS): such
+      // files are served as a download only.
+      const declaredMime = String(item.mimeType || 'application/octet-stream').trim();
+      const baseMime = declaredMime.split(';')[0].trim().toLowerCase();
+      const isSvg = baseMime === 'image/svg+xml';
+      const isActiveContent =
+        /^(text\/(html|xml|javascript|ecmascript)|application\/(xhtml\+xml|xml|javascript|x-javascript|ecmascript)|multipart\/related|message\/rfc822)$/.test(
+          baseMime
+        ) ||
+        (baseMime.endsWith('+xml') && !isSvg);
+      const wantsInline = req.query.inline === '1' || req.query.inline === 'true';
+      const isInline = wantsInline && !isActiveContent && !isSvg;
       const utf8Name = item.originalName;
       const asciiName = utf8Name.replace(/[^\w\-_.]/g, '_');
       res.setHeader(
         'Content-Disposition',
         `${isInline ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(utf8Name)}`
       );
-      res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
+      res.setHeader('Content-Type', isActiveContent ? 'application/octet-stream' : declaredMime);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Accept-Ranges', 'bytes');
 
       const rangeHeader = req.headers.range;
       if (rangeHeader && fileSize > 0) {
         const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
-        if (match) {
-          const start = match[1] ? Number(match[1]) : 0;
-          const end = match[2] ? Math.min(fileSize - 1, Number(match[2])) : fileSize - 1;
+        if (match && (match[1] || match[2])) {
+          // "bytes=-N" means the last N bytes, not bytes 0..N.
+          const start = match[1]
+            ? Number(match[1])
+            : Math.max(0, fileSize - Number(match[2]));
+          const end = match[1] && match[2]
+            ? Math.min(fileSize - 1, Number(match[2]))
+            : fileSize - 1;
           if (!Number.isNaN(start) && !Number.isNaN(end) && start <= end && start < fileSize) {
             const chunkSize = end - start + 1;
             res.status(206);
@@ -10950,9 +11361,15 @@ ${JSON.stringify(chunk)}`,
       await logUserActivity(user.id, 'delete_shared_lecture', `حذف محاضرة مشتركة ID: ${lectureId}`);
       res.json({ok: true});
     } catch (err) {
-      res.status(401).json({error: err instanceof Error ? err.message : 'غير مسموح.'});
+      res.status(403).json({error: err instanceof Error ? err.message : 'غير مسموح.'});
     }
   });
+
+  const httpServer = http.createServer(app);
+  httpServer.maxConnections = 2000;
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 120000;
+  httpServer.keepAliveTimeout = 65000;
 
   // Real-time WebSocket Server for Unlimited Group Meetings (WebRTC Signaling + Chat + Whiteboard Sync)
   interface MeetingPeerClient {
@@ -11157,7 +11574,19 @@ ${JSON.stringify(chunk)}`,
     }
   });
 
-  if (viteReadyPromise) {
+  if (process.env.NODE_ENV !== 'production') {
+    const viteReadyPromise = import('vite').then(({createServer: createViteServer}) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          ws: {server: httpServer},
+        },
+        appType: 'spa',
+      })
+    );
+    viteReadyPromise.catch((err) => {
+      console.error('Failed to start Vite middleware:', err);
+    });
     app.use((req, res, next) => {
       void viteReadyPromise
         .then((vite) => {
@@ -11166,6 +11595,7 @@ ${JSON.stringify(chunk)}`,
         .catch(next);
     });
   } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(
       express.static(distDir, {
         setHeaders(res, filePath) {
@@ -11192,6 +11622,12 @@ ${JSON.stringify(chunk)}`,
         next();
         return;
       }
+      // A missing asset must be a real 404. Answering with index.html (HTML, status 200) makes the
+      // browser fail with "Failed to load module script" and triggered endless reload loops.
+      if (req.path.startsWith('/assets/') || /\.(?:js|mjs|css|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|json|wasm|mp3|mp4|webm)$/i.test(req.path)) {
+        res.status(404).type('text/plain').send('Not found');
+        return;
+      }
       const indexPath = path.join(distDir, 'index.html');
       if (!fsSync.existsSync(indexPath)) {
         res.status(503).send('جاري تجهيز ملفات المنصة، يرجى تحديث الصفحة بعد لحظات.');
@@ -11201,7 +11637,18 @@ ${JSON.stringify(chunk)}`,
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
       res.setHeader('Surrogate-Control', 'no-store');
-      res.sendFile(indexPath);
+      // Link previews (WhatsApp/Telegram/Facebook) need an absolute image URL, so the page origin is
+      // filled in per request. The host is validated so a forged Host header cannot inject markup.
+      try {
+        const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+        const proto = fwdProto === 'http' ? 'http' : 'https';
+        const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+        const origin = /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(rawHost) ? `${proto}://${rawHost}` : '';
+        const html = fsSync.readFileSync(indexPath, 'utf8').split('%%EHA_ORIGIN%%').join(origin);
+        res.type('html').send(html);
+      } catch {
+        res.sendFile(indexPath);
+      }
     });
   }
 
@@ -11230,6 +11677,11 @@ ${JSON.stringify(chunk)}`,
   httpServer.on('upgrade', async (request, socket, head) => {
     const urlStr = request.url || '';
     if (!urlStr.startsWith('/ws/meeting')) {
+      // In development Vite handles its own HMR socket. In production nothing
+      // else listens, so close the socket instead of leaving it hanging open.
+      if (process.env.NODE_ENV === 'production') {
+        socket.destroy();
+      }
       return;
     }
     try {
@@ -11253,6 +11705,8 @@ ${JSON.stringify(chunk)}`,
     }
   });
 
+  void prepareYtDlp();
+  setInterval(() => void prepareYtDlp(), 24 * 60 * 60_000).unref();
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`EHA server listening on http://0.0.0.0:${PORT}`);
   });
